@@ -1,0 +1,335 @@
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isDraftId, isSheetId, isOperationId } from './protocol.mjs';
+import { parseTurnDsl } from './dsl.mjs';
+import { renderCanvasSvg, renderDraftSvg, renderGuideSvg } from './svg.mjs';
+import { openStore, StoreError } from './store.mjs';
+import * as html from './html.mjs';
+
+const assets = new Map(['draw', 'animate'].map(name => [
+  `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
+]));
+const policy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; ";
+const headers = {
+  'Referrer-Policy': 'same-origin',
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
+function send(res, status, body, type = 'text/html', active = false) {
+  res.writeHead(status, {
+    ...headers, 'Content-Type': type + '; charset=utf-8',
+    'Content-Security-Policy': policy + (active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
+    ...res.getHeaders(),
+  });
+  res.end(body);
+}
+const page = (res, body, active = false) => send(res, 200, body, 'text/html', active);
+const svg = (res, body) => send(res, 200, body, 'image/svg+xml');
+const json = (res, status, obj) => send(res, status, JSON.stringify(obj), 'application/json');
+function redirect(res, target) {
+  res.setHeader('Location', target);
+  send(res, 303, '');
+}
+function fail(statusCode = 400, code = 'BAD_REQUEST', message = '请求参数无效。') {
+  throw new StoreError(statusCode, code, message);
+}
+const forbidden = () => fail(403, 'FORBIDDEN', '请从本机画册进入。');
+const missing = () => fail(404, 'NOT_FOUND', '页面或试画不存在。');
+const stale = () => fail(409, 'STALE_REVISION', '画纸已更新，请重新打开。');
+const staleDraft = () => fail(409, 'STALE_DRAFT', '试画已失效，请重新试画后确认。');
+const expired = () => fail(403, 'CSRF_EXPIRED', '页面已过期，请刷新。');
+const randomId = () => randomBytes(16).toString('hex');
+const eq = (a, b) => typeof a === 'string' && /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+function header(req, key) {
+  const values = req.headersDistinct[key];
+  if (values?.length > 1) forbidden();
+  return values?.[0];
+}
+
+export function allowGet(req) {
+  const site = header(req, 'sec-fetch-site'), mode = header(req, 'sec-fetch-mode'), dest = header(req, 'sec-fetch-dest');
+  if (req.url === '/health' && !site && !mode && !dest) return true;
+  const doc = mode === 'navigate' && dest === 'document';
+  if (site === 'same-origin') {
+    return doc || (['cors', 'same-origin', 'no-cors'].includes(mode) && ['image', 'script', 'empty'].includes(dest));
+  }
+  return doc && (site === 'none' || (req.url === '/' && ['same-site', 'cross-site'].includes(site)));
+}
+
+function parameters(source) {
+  const out = Object.create(null);
+  for (const pair of source.replaceAll('+', ' ').split('&')) {
+    if (!pair) continue;
+    const split = pair.indexOf('=');
+    const key = decodeURIComponent(split < 0 ? pair : pair.slice(0, split));
+    if (Object.hasOwn(out, key)) fail();
+    out[key] = split < 0 ? '' : decodeURIComponent(pair.slice(split + 1));
+  }
+  return out;
+}
+
+async function readBody(req, origin, api) {
+  if (header(req, 'origin') !== origin || header(req, 'sec-fetch-site') !== 'same-origin') forbidden();
+  const type = header(req, 'content-type') ?? '';
+  const [mime, ...params] = type.toLowerCase().split(/\s*;\s*/);
+  if (mime !== (api ? 'application/json' : 'application/x-www-form-urlencoded')
+      || params.length > 1 || (params.length && !/^charset\s*=\s*(utf-8|"utf-8")$/.test(params[0])))
+    fail(415, 'CONTENT_TYPE', '请求类型无效。');
+  const max = api ? LIMITS.HUMAN_BODY_BYTES : LIMITS.FORM_BODY_BYTES;
+  const limit = () => fail(413, 'TOO_LARGE', '提交内容过大。');
+  if (Number(req.headers['content-length']) > max) limit();
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > max) limit();
+    chunks.push(chunk);
+  }
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+    const body = api ? JSON.parse(text) : parameters(text);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) fail();
+    return body;
+  } catch {
+    fail();
+  }
+}
+
+function integer(raw) {
+  if (typeof raw !== 'string' || !/^(0|[1-9]\d*)$/.test(raw) || !Number.isSafeInteger(Number(raw))) fail();
+  return Number(raw);
+}
+
+function viewInput(body) {
+  const guide = body.set_guide ?? body.guide ?? 'off';
+  const zoom = integer(body.set_zoom ?? body.zoom ?? '1');
+  const { color = DEFAULT_STYLES.xiaolong.color } = body;
+  // The textarea counts each newline once, even when the form sends CRLF.
+  const dsl = (body.dsl ?? '').replace(/\r\n?/g, '\n');
+  const width = integer(body.width ?? '3');
+  if (!GUIDES.includes(guide) || !ZOOMS.includes(zoom) || !isStyle({ color, width }) || dsl.length > LIMITS.DSL_LENGTH) fail();
+  return { guide, zoom, color, width, dsl };
+}
+const matches = (a, b) => a && a.color === b.color && a.width === b.width && a.dsl === b.dsl;
+
+export function createServer({
+  host = '127.0.0.1', port = 4420, filePath, dbPath, dbFilePath,
+  draftTtlMs = LIMITS.DRAFT_TTL_MS, now = Date.now,
+} = {}) {
+  if (host !== '127.0.0.1') throw new Error('仅允许监听 127.0.0.1。');
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('端口无效。');
+  const database = filePath ?? dbPath ?? dbFilePath ?? fileURLToPath(new URL('../data/studio-v1.sqlite', import.meta.url));
+  const drafts = new Map();
+  let store, secret, actualPort = port;
+  const sign = (...parts) => createHmac('sha256', secret).update(JSON.stringify(parts)).digest('hex');
+  const config = (sheet, action) => ({
+    sheet, op_id: randomUUID(), csrf: sign(sheet.id, action, sheet.revision),
+  });
+
+  // Cookie possession only selects a draft namespace. Every POST also needs a signed token.
+  function session(req, res) {
+    const cookie = /(?:^|;\s*)studio=([0-9a-f]{32})(?:;|$)/.exec(req.headers.cookie ?? '');
+    if (cookie) return cookie[1];
+    const id = randomId();
+    res.setHeader('Set-Cookie', `studio=${id}; Path=/; HttpOnly; SameSite=Strict`);
+    return id;
+  }
+  function prune() {
+    const time = new Date(now()).getTime();
+    for (const [key, value] of drafts) if (value.expires <= time) drafts.delete(key);
+    return time;
+  }
+  function lookup(id, key, owner, onMissing = missing) {
+    prune();
+    const d = drafts.get(key);
+    if (!isDraftId(key) || d?.id !== id || d.owner !== owner) onMissing();
+    return d;
+  }
+  function saveDraft(res, sheet, owner, input, strokes) {
+    const expires = prune() + draftTtlMs;
+    for (const [key, draft] of drafts) {
+      if (draft.id === sheet.id && draft.owner === owner) drafts.delete(key);
+    }
+    while (drafts.size >= LIMITS.MAX_DRAFTS) drafts.delete(drafts.keys().next().value);
+    const key = randomId();
+    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, input, strokes, expires });
+    redirect(res, `/s/${sheet.id}/d/${key}`);
+  }
+
+  function get(req, res, id, route, query) {
+    const sheet = store.getSheet(id);
+    const finished = sheet.status === 'finished';
+    if (route === 'canvas.svg') {
+      const rev = integer(query.rev);
+      if (rev !== sheet.revision) stale();
+      const frame = store.getFrame(id);
+      if (frame.sheet.revision !== rev) stale();
+      return svg(res, renderCanvasSvg(frame));
+    }
+    if (route === 'guide.svg') {
+      if (!['100', '50'].includes(query.step)) fail();
+      return svg(res, renderGuideSvg({ step: Number(query.step) }));
+    }
+    if (['replay', 'frame.svg', 'animate', 'api/replay'].includes(route)) {
+      if (!finished) fail(409, 'NOT_FINISHED', '结画后才能回放。');
+      if (route === 'api/replay') return json(res, 200, store.getReplay(id));
+      const stroke = query.stroke === undefined && route !== 'frame.svg'
+        ? (route === 'animate' ? 0 : sheet.stroke_count) : integer(query.stroke);
+      if (stroke > sheet.stroke_count) fail();
+      if (route === 'frame.svg') return svg(res, renderCanvasSvg(store.getFrame(id, stroke)));
+      if (route === 'animate') return page(res, html.renderAnimate({ sheet, stroke }), true);
+      return page(res, html.renderReplay({ ...store.getReplay(id), stroke }));
+    }
+    if (route === 'draw' || route === 'turn') {
+      const author = route === 'draw' ? 'human' : 'xiaolong';
+      if (author !== sheet.current_turn) return page(res, html.renderWaiting({ sheet, author }));
+      if (route === 'draw') return page(res, html.renderDraw({
+        ...config(sheet, 'human'), finish: config(sheet, 'finish'),
+      }), true);
+      session(req, res);
+      return page(res, html.renderTurn(config(sheet, 'xiaolong')));
+    }
+    if (route === 'finish') {
+      if (finished) fail(409, 'FINISHED', '这幅画已完成。');
+      return page(res, html.renderFinishConfirm(config(sheet, 'finish')));
+    }
+    const draft = /^d\/([0-9a-f]{32})(\.svg)?$/.exec(route);
+    if (!draft) missing();
+    res.setHeader('Referrer-Policy', 'origin');
+    const d = lookup(id, draft[1], session(req, res));
+    if (d.revision !== sheet.revision) stale();
+    if (draft[2]) {
+      if (!d.strokes) missing();
+      return svg(res, renderDraftSvg(d));
+    }
+    return page(res, html.renderTurn({ ...config(sheet, 'xiaolong'), ...d.input, draft_id: draft[1], preview: !!d.strokes }));
+  }
+
+  function post(req, res, id, route, body) {
+    const human = route === 'api/human-turn';
+    const author = human ? 'human' : route === 'finish' ? body.author : 'xiaolong';
+    const revision = human ? body.expected_revision : integer(body.expected_revision);
+    if (!Number.isSafeInteger(revision) || revision < 0 || !isOperationId(body.op_id)) fail();
+    const token = sign(id, route === 'finish' ? 'finish' : author, revision);
+    if (!eq(body.csrf, token)) {
+      // Refresh only on an authenticated-origin JSON request with a stale, well-formed token.
+      if (human && typeof body.csrf === 'string' && /^[0-9a-f]{64}$/.test(body.csrf))
+        return json(res, 403, { code: 'CSRF_EXPIRED', csrf: token });
+      expired();
+    }
+    function commit(action, strokes) {
+      if (route !== 'finish' && !['commitTurn', 'commitAndFinish'].includes(action)) fail();
+      const result = store.applyOperation({ sheet_id: id, op_id: body.op_id, action, author,
+        expected_revision: revision, strokes, now: now() });
+      const target = result.status === 'finished' ? 'replay' : human ? 'turn' : 'draw';
+      const location = `/s/${id}/${target}`;
+      return human ? json(res, 200, { ...result, location }) : redirect(res, location);
+    }
+    if (human) return commit(body.action, body.strokes);
+    if (route === 'finish') return commit('finish', []);
+
+    res.setHeader('Referrer-Policy', 'origin');
+    const sheet = store.getSheet(id);
+    const owner = session(req, res);
+    const old = body.draft_id ? lookup(id, body.draft_id, owner, route === 'turn' ? staleDraft : missing) : null;
+    if (old && old.revision !== revision) stale();
+    const input = viewInput(body);
+    const unchanged = matches(old?.input, input);
+    if (old && !unchanged) drafts.delete(body.draft_id);
+    if (route === 'turn' && unchanged && old.strokes) return commit(body.action, old.strokes);
+    if (sheet.revision !== revision || sheet.current_turn !== 'xiaolong') stale();
+    if (route === 'view') return saveDraft(res, sheet, owner, input, unchanged ? old.strokes : null);
+    const parsed = parseTurnDsl(input.dsl, input);
+    if (!parsed.ok || route === 'turn') {
+      const e = parsed.error;
+      const error = e ? `第 ${e.stroke_no} 笔，第 ${e.line} 行 · ${e.message}` : '内容已变更，请重新试画后确认。';
+      return send(res, 422, html.renderTurn({ ...config(sheet, 'xiaolong'), ...input, error }));
+    }
+    return saveDraft(res, sheet, owner, input, parsed.strokes);
+  }
+
+  async function handle(req, res) {
+    if (header(req, 'host') !== `${host}:${actualPort}`) forbidden();
+    const isGet = req.method === 'GET';
+    if (!isGet && req.method !== 'POST') fail(405, 'METHOD', '不支持此请求方式。');
+    if (isGet && !allowGet(req)) forbidden();
+    const [path, search = '', extra] = req.url.split('?');
+    if (extra !== undefined) fail();
+    const api = path.startsWith('/api/');
+    const body = isGet ? null : await readBody(req, app.url, api);
+    if (isGet) {
+      if (path === '/health') return json(res, 200, { status: 'ok', service: 'ABlankSheet', port: actualPort });
+      if (path === '/') return page(res, html.renderHome({
+        sheets: store.listSheets(), csrf: sign('createSheet'), op_id: randomUUID(),
+      }));
+      if (assets.has(path)) return send(res, 200, assets.get(path), 'text/javascript');
+    } else if (path === '/sheets') {
+      if (!eq(body.csrf, sign('createSheet'))) expired();
+      if (!isOperationId(body.op_id)) fail();
+      const sheet = store.createSheet({ title: body.title, first_turn: body.first_turn, op_id: body.op_id, now: now() });
+      return redirect(res, `/s/${sheet.id}/${sheet.current_turn === 'human' ? 'draw' : 'turn'}`);
+    }
+
+    const match = (api ? /^\/api\/sheets\/([^/]+)\/([^/]+)$/ : /^\/s\/([^/]+)\/(.+)$/).exec(path);
+    if (!match || !isSheetId(match[1]) || (!api && match[2].includes('/') && !match[2].startsWith('d/'))) missing();
+    const [, id, suffix] = match, route = api ? 'api/' + suffix : suffix;
+    if (isGet) return get(req, res, id, route, parameters(search));
+    if (!['view', 'preview', 'turn', 'finish', 'api/human-turn'].includes(route)) missing();
+    return post(req, res, id, route, body);
+  }
+
+  const server = createHttpServer({ requireHostHeader: false }, (req, res) => {
+    handle(req, res).catch(error => {
+      req.resume();
+      if (error instanceof URIError) error = new StoreError(400, 'BAD_REQUEST', '地址格式无效。');
+      const { statusCode, code, message } = error instanceof StoreError ? error :
+        new StoreError(500, 'INTERNAL', '服务暂时不可用。');
+      if (statusCode === 500) console.error(error);
+      if (req.url.startsWith('/api/')) json(res, statusCode, { code, message });
+      else send(res, statusCode, html.renderError({ statusCode, title: code, message }));
+    });
+  });
+  async function start() {
+    if (server.listening) return app;
+    secret = randomBytes(32);
+    store = openStore({ filePath: database });
+    try {
+      server.listen({ host, port });
+      await once(server, 'listening');
+    } catch (error) {
+      store.close();
+      store = null;
+      throw error;
+    }
+    actualPort = server.address().port;
+    return app;
+  }
+  async function close() {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    store?.close();
+    store = null;
+    drafts.clear();
+  }
+  const app = { server, get url() { return `http://${host}:${actualPort}`; },
+    get port() { return actualPort; }, start, close };
+  return app;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const app = createServer();
+  await app.start();
+  console.log(`一张白纸已启动，请访问 ${app.url}/`);
+  const shutdown = async () => {
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+    await app.close();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}

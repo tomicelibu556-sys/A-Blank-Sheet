@@ -1,0 +1,292 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { request } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createServer } from '../src/server.mjs';
+
+const meta = (site = 'same-origin',mode = 'navigate',dest = 'document') =>
+  ({'sec-fetch-site':site,'sec-fetch-mode':mode,'sec-fetch-dest':dest});
+const img = meta('same-origin','no-cors','image');
+const xhr = meta('same-origin','cors','empty');
+const hidden = s => Object.fromEntries(Array.from(s.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g),
+  ([,name,value])=>[name,value]));
+const attr = (s,k) => s.match(new RegExp(`data-${k}="([^"]+)"`))[1];
+const dsl = 'M 0 0\nQ 100 200 300 400';
+const dot = {kind:'freehand',color:'#1b1f24',width:3,start_ms:0,points:[[1,2,0]]};
+const bodyFor = s => ({op_id:attr(s,'op-id'),csrf:attr(s,'csrf'),expected_revision:Number(attr(s,'revision')),
+  action:'commitTurn',strokes:[dot]});
+
+async function fixture(t, options={}) {
+  const dir = mkdtempSync(join(tmpdir(),'blank-http-'));
+  const app = createServer({filePath:join(dir,'test.sqlite'),port:0,...options});
+  t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
+  assert.equal(app.server.listening,false);
+  await app.start();
+  async function exchange(path,method,headers,body,status) {
+    const r = await new Promise((accept,reject)=>{
+      const req = request(app.url+path,{method,headers},accept);
+      req.on('error',reject);
+      req.end(body);
+    });
+    const text = await r.setEncoding('utf8').toArray().then(chunks=>chunks.join(''));
+    assert.equal(r.statusCode,status,`${method} ${path} · ${text.slice(-250)}`);
+    assert.equal(r.headers['cache-control'],'no-store');
+    assert.equal(r.headers['x-content-type-options'],'nosniff');
+    return {text, headers:r.headers, location:r.headers.location, fields:hidden(text),
+      cookie:r.headers['set-cookie']?.[0].split(';')[0]};
+  }
+  const get = (path,status=200,headers=meta())=>exchange(path,'GET',headers,undefined,status);
+  const form = (path,data,status=303,cookie,headers={})=>exchange(path,'POST',
+    {...meta(),origin:app.url,'content-type':'application/x-www-form-urlencoded',
+      ...(cookie?{cookie}:{}),...headers},typeof data==='string'?data:new URLSearchParams(data).toString(),status);
+  const api = async (path,data,status=200,headers={})=>JSON.parse((await exchange(path,'POST',
+    {...xhr,origin:app.url,'content-type':'application/json',...headers},
+    typeof data==='string'?data:JSON.stringify(data),status)).text);
+  async function create(first_turn='human') {
+    const home = await get('/');
+    const {location} = await form('/sheets',{...home.fields,first_turn});
+    const id = location.split('/')[2];
+    const view = await get(location);
+    return {...view,id,base:'/s/'+id,human:'/api/sheets/'+id+'/human-turn',replay:'/api/sheets/'+id+'/replay'};
+  }
+  return {app,get,form,api,create,exchange};
+}
+
+test('首页导航、健康检查、模块和同源限制',async t=>{
+  const {app,get,exchange} = await fixture(t);
+  assert.equal(JSON.parse((await get('/health',200,{})).text).port,app.port);
+  const home = await get('/',200,meta('cross-site'));
+  assert.match(home.headers['content-security-policy'],/script-src 'none'/);
+  for (const name of ['draw','animate']) {
+    const result = await get('/assets/'+name+'.js',200,meta('same-origin','cors','script'));
+    assert.match(result.headers['content-type'],/javascript/);
+    assert.match(result.text,/export function/);
+  }
+  await get('/',403,{});
+  await get('/',403,{...meta(),host:'localhost'});
+  await get('/assets/draw.js',403,meta('cross-site','no-cors','script'));
+  await get('/assets/unknown.js',404);
+  await exchange('/','PUT',meta(),'',405);
+});
+
+test('本机绑定、端口冲突不会自动换端口',async t=>{
+  assert.throws(()=>createServer({host:'0.0.0.0'}));
+  const {app} = await fixture(t);
+  const other = createServer({port:app.port,filePath:':memory:'});
+  await assert.rejects(other.start(),{code:'EADDRINUSE'});
+  await other.close();
+});
+
+test('建纸幂等、Unicode 标题、表单来源、CSRF 与容量',async t=>{
+  const {get,form} = await fixture(t);
+  const {fields} = await get('/');
+  await form('/sheets',fields,403,null,{origin:'null'});
+  await form('/sheets',fields,403,null,{'sec-fetch-site':'same-site'});
+  await form('/sheets',fields,415,null,{'content-type':'text/plain'});
+  await form('/sheets',{...fields,csrf:''},403);
+  await form('/sheets','a=1&a=2',400);
+  await form('/sheets','a=%FF',400);
+  await form('/sheets','a'.repeat(131073),413);
+  await form('/sheets',{...fields,title:'龙'.repeat(41)},400);
+  const data = {...fields,title:'🐉'.repeat(40)};
+  const a = await form('/sheets',data);
+  assert.equal((await form('/sheets',data)).location,a.location);
+  await form('/sheets',{...fields,title:'别名'},409);
+  assert.ok((await get('/')).text.includes(data.title));
+});
+
+test('先生交棒、小龙试画提交并结画、逐笔与动画回放',async t=>{
+  const {get,create,form,api} = await fixture(t);
+  const s = await create();
+  const {base} = s;
+  assert.match(s.headers['content-security-policy'],/script-src 'self'; connect-src 'self'/);
+  assert.match((await get(base+'/turn')).text,/请稍候/);
+  for (const route of ['/animate','/frame.svg?stroke=0','/replay'])
+    assert.match((await get(base+route,409)).text,/NOT_FINISHED/);
+  assert.match((await get(s.replay,409,xhr)).text,/NOT_FINISHED/);
+  await get(base+'/canvas.svg?rev=0',200,img);
+  await get(base+'/canvas.svg?rev=00',400,img);
+  const body = bodyFor(s.text);
+  const result = await api(s.human,body);
+  assert.equal(result.location,base+'/turn');
+  assert.deepEqual(await api(s.human,body),result);
+  assert.equal((await api(s.human,{...body,strokes:[dot,dot]},409)).code,'OP_CONFLICT');
+  await get(base+'/canvas.svg?rev=0',409,img);
+  assert.match((await get(base+'/canvas.svg?rev=1',200,img)).text,/<circle/);
+  const turn = await get(result.location);
+  assert.match(turn.headers['set-cookie'][0],/HttpOnly; SameSite=Strict/);
+  const {cookie} = turn;
+  const input = {dsl,width:5,color:'#be185d'};
+  const pr = await form(base+'/preview',{...turn.fields,...input},303,cookie);
+  const draft = await get(pr.location,200,{...meta(),cookie});
+  assert.equal(draft.headers['referrer-policy'],'origin');
+  assert.match((await get(pr.location+'.svg',200,{...img,cookie})).text,/#be185d/);
+  const confirm = {...draft.fields,...input,action:'commitAndFinish'};
+  for (let i=0;i<2;i++) assert.equal((await form(base+'/turn',confirm,303,cookie)).location,base+'/replay');
+  const r = JSON.parse((await get(s.replay,200,xhr)).text);
+  assert.equal(r.turns.length,2);
+  assert.deepEqual(r.strokes.map(s=>s.kind),['freehand','vector']);
+  assert.doesNotMatch((await get(base+'/frame.svg?stroke=0',200,img)).text,/circle|path/);
+  assert.match((await get(base+'/frame.svg?stroke=2',200,img)).text,/circle.*path/);
+  await get(base+'/frame.svg?stroke=3',400,img);
+  await get(base+'/replay?stroke=-1',400);
+  assert.match((await get(base+'/replay?stroke=0')).text,/frame.svg\?stroke=0/);
+  assert.match((await get(base+'/animate')).text,/animate.js/);
+  assert.deepEqual(await api(s.human,body),result);
+});
+
+test('草稿按会话隔离、网格与缩放保留试画、到期删除',async t=>{
+  let time = 0;
+  const {create,form,get} = await fixture(t,{draftTtlMs:10,now:()=>time});
+  const {base,fields,cookie} = await create('xiaolong');
+  const p = await form(base+'/preview',{...fields,dsl},303,cookie);
+  const other = await get(base+'/turn');
+  for (const path of [p.location,p.location+'.svg']) {
+    await get(path,404);
+    await get(path,404,{...meta(),cookie:other.cookie});
+  }
+  const d = await get(p.location,200,{...meta(),cookie});
+  await form(base+'/turn',{...d.fields,dsl,action:'commitTurn'},409,other.cookie);
+  const v = await form(base+'/view',{...d.fields,dsl,set_guide:50,set_zoom:2},303,cookie);
+  const view = await get(v.location,200,{...meta(),cookie});
+  assert.match(view.text,/double.*guide.svg\?step=50.*私密试画/s);
+  assert.match(view.text,/commitAndFinish/);
+  for (const step of [50,100]) await get(base+'/guide.svg?step='+step,200,img);
+  await get(base+'/guide.svg?step=25',400,img);
+  time=10;
+  await form(base+'/turn',{...view.fields,dsl,action:'commitTurn'},409,cookie);
+  await get(v.location,404,{...meta(),cookie});
+});
+
+test('浏览器提交的 CRLF 换行与编辑区采用相同的字符上限',async t=>{
+  const {create,form,get} = await fixture(t);
+  const {base,fields,cookie} = await create('xiaolong');
+  const full = dsl.padEnd(16384, ' ').replaceAll('\n','\r\n');
+  const draft = await form(base+'/preview',{...fields,dsl:full},303,cookie);
+  await get(draft.location+'.svg',200,{...img,cookie});
+  await form(base+'/preview',{...fields,dsl:full+' '},400,cookie);
+});
+
+test('试画 A → 缩放 B → 改 DSL 切网格 C，旧试画不能抢先交棒',async t=>{
+  const {create,form,get} = await fixture(t);
+  const {base,fields,cookie} = await create('xiaolong');
+  const a = await form(base+'/preview',{...fields,dsl},303,cookie);
+  const pageA = await get(a.location,200,{...meta(),cookie});
+  const b = await form(base+'/view',{...pageA.fields,dsl,set_zoom:2},303,cookie);
+  const pageB = await get(b.location,200,{...meta(),cookie});
+  await get(b.location+'.svg',200,{...img,cookie});
+  await get(a.location,404,{...meta(),cookie});
+  const edited = dsl+'\nL 9 9';
+  const c = await form(base+'/view',{...pageB.fields,dsl:edited,set_guide:50},303,cookie);
+  const pageC = await get(c.location,200,{...meta(),cookie});
+  assert.match(pageC.text,/double.*guide.svg\?step=50/s);
+  assert.doesNotMatch(pageC.text,/commitTurn|私密试画.*\.svg/);
+  for (const [draft,page] of [[a,pageA],[b,pageB]]) {
+    await get(draft.location+'.svg',404,{...img,cookie});
+    await form(base+'/turn',{...page.fields,dsl,action:'commitTurn'},409,cookie);
+  }
+  const next = await form(base+'/preview',{...pageC.fields,dsl:edited},303,cookie);
+  const current = await get(next.location,200,{...meta(),cookie});
+  await form(base+'/turn',{...current.fields,dsl:edited,action:'commitTurn'},303,cookie);
+});
+
+test('从空表单再次试画只替换同一画纸、同一会话的草稿',async t=>{
+  const {create,form,get} = await fixture(t);
+  const {base,fields,cookie} = await create('xiaolong');
+  const other = await create('xiaolong');
+  const first = await form(base+'/preview',{...fields,dsl},303,cookie);
+  const sessionDraft = await form(base+'/preview',{...fields,dsl},303,other.cookie);
+  const sheetDraft = await form(other.base+'/preview',{...other.fields,dsl},303,cookie);
+  await form(base+'/turn',{...fields,dsl,draft_id:sheetDraft.location.split('/').at(-1),action:'commitTurn'},409,cookie);
+  const latest = await form(base+'/preview',{...fields,dsl},303,cookie);
+  await get(first.location+'.svg',404,{...img,cookie});
+  await get(sessionDraft.location+'.svg',200,{...img,cookie:other.cookie});
+  await get(sheetDraft.location+'.svg',200,{...img,cookie});
+  await get(latest.location+'.svg',200,{...img,cookie});
+});
+
+test('先生原页确认仅结画，使用独立表单且不提交本轮笔迹',async t=>{
+  const {create,form,get} = await fixture(t);
+  const {base,fields,text,replay} = await create();
+  assert.notEqual(fields.op_id,attr(text,'op-id'));
+  assert.notEqual(fields.csrf,attr(text,'csrf'));
+  assert.equal((await form(base+'/finish',fields)).location,base+'/replay');
+  assert.deepEqual(JSON.parse((await get(replay,200,xhr)).text).strokes,[]);
+});
+
+for (const change of [{dsl:dsl+'\nL 9 9'},{color:'#2563eb'},{width:2}]) {
+  test('视图变更立即作废旧预览 · '+Object.keys(change)[0],async t=>{
+    const {create,get,form} = await fixture(t);
+    const {base,fields,cookie} = await create('xiaolong');
+    const p = await form(base+'/preview',{...fields,dsl},303,cookie);
+    const d = await get(p.location,200,{...meta(),cookie});
+    const v = await form(base+'/view',{...d.fields,dsl,...change,set_zoom:2},303,cookie);
+    const page = await get(v.location,200,{...meta(),cookie});
+    assert.doesNotMatch(page.text,/commitTurn|\/d\/\w+\.svg/);
+    await get(p.location+'.svg',404,{...img,cookie});
+    await get(v.location+'.svg',404,{...img,cookie});
+  });
+}
+
+test('试画报错保留指令，提交时再次核对预览，支持 32 笔交棒与独立结画',async t=>{
+  const {create,get,form} = await fixture(t);
+  const {base,fields,cookie,replay} = await create('xiaolong');
+  assert.match((await form(base+'/preview',{...fields,dsl:'M 2 2'},422,cookie)).text,/第 1 笔/);
+  const full = Array(32).fill(dsl).join('\n\n');
+  const preview = async () => {
+    const p = await form(base+'/preview',{...fields,dsl:full},303,cookie);
+    const d = await get(p.location,200,{...meta(),cookie});
+    return {...d.fields,dsl:full,action:'commitTurn'};
+  };
+  await form(base+'/turn',{...await preview(),width:2},422,cookie);
+  assert.equal((await form(base+'/turn',await preview(),303,cookie)).location,base+'/draw');
+  const finish = await get(base+'/finish');
+  await form(base+'/finish',finish.fields);
+  await form(base+'/finish',finish.fields);
+  assert.equal(JSON.parse((await get(replay,200,xhr)).text).strokes.length,32);
+});
+
+test('服务重启回填 CSRF，原操作号重发，JSON 来源及容量限制',async t=>{
+  const {app,create,api} = await fixture(t);
+  const s = await create(), body = bodyFor(s.text);
+  await api(s.human,'{',400);
+  await api(s.human,' '.repeat(4194305),413);
+  await api(s.human,{...body,strokes:[{...dot,points:[[0,999,0]]}]},422);
+  await app.close();
+  await app.start();
+  const denied = await api(s.human,body,403,{origin:'null'});
+  assert.equal(denied.csrf,undefined);
+  const refresh = await api(s.human,body,403);
+  assert.equal(refresh.code,'CSRF_EXPIRED');
+  assert.notEqual(refresh.csrf,body.csrf);
+  const done = await api(s.human,{...body,csrf:refresh.csrf,action:'commitAndFinish'});
+  assert.equal(done.status,'finished');
+  assert.equal(done.stroke_count,1);
+});
+
+test('草稿内存容量 256，超限只淘汰最早的一份', async t=>{
+  const {create,form,get} = await fixture(t);
+  const {base,fields} = await create('xiaolong');
+  const drafts = [];
+  for (let i=0;i<257;i++) {
+    drafts.push(await form(base+'/view',{...fields,dsl:String(i)}));
+  }
+  for (const i of [0,1,256])
+    await get(drafts[i].location,i===0?404:200,{...meta(),cookie:drafts[i].cookie});
+});
+
+test('全容量手绘提交后回放不丢采样，拒绝多出的第 50001 点', async t=>{
+  const {create,api,get} = await fixture(t);
+  const s = await create();
+  const strokes = [20000,20000,10000].map((n,i)=>({
+    ...dot,start_ms:i*20000,points:Array.from({length:n},(_,j)=>[j%1001,j%701,j]),
+  }));
+  const body = {...bodyFor(s.text),action:'commitAndFinish',strokes};
+  await api(s.human,{...body,strokes:[...strokes,{...dot,start_ms:50000}]},422);
+  await api(s.human,body);
+  const result = JSON.parse((await get(s.replay,200,xhr)).text);
+  assert.deepEqual(result.strokes.map(s=>s.points),strokes.map(s=>s.points));
+});

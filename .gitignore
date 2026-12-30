@@ -1,0 +1,21 @@
+# Artwork, experiments and SQLite sidecars stay local.
+/data/
+/stage0-archive/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+*.bak
+
+# Local launchers, dependencies and editor files
+/.launcher/
+*.exe
+*.lnk
+node_modules/
+.env
+.env.*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

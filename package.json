@@ -1,0 +1,15 @@
+{
+  "name": "a-blank-sheet",
+  "version": "1.0.0",
+  "description": "让手绘与矢量笔迹在同一张白纸上接力，完成后从第一笔开始回看。",
+  "license": "MIT",
+  "repository": "github:tomicelibu556-sys/A-Blank-Sheet",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.16.0" },
+  "scripts": {
+    "start": "node ./src/server.mjs",
+    "shortcut": "node ./tools/windows/install.mjs",
+    "test": "node --test"
+  }
+}
