@@ -1,7 +1,8 @@
 {
   "name": "a-blank-sheet",
   "version": "1.0.0",
-  "description": "让手绘与矢量笔迹在同一张白纸上接力，完成后从第一笔开始回看。",
+  "description": "和 ChatGPT 网页版一起画画。你用鼠标起笔，AI 看图接笔，画完一起逐笔回放。无需 API Key。",
+  "keywords": ["chatgpt", "human-ai-collaboration", "drawing", "svg", "stroke-replay"],
   "license": "MIT",
   "repository": "github:tomicelibu556-sys/A-Blank-Sheet",
   "private": true,
