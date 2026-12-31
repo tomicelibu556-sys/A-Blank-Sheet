@@ -51,9 +51,21 @@ function samples() {
       pen({fill:wash,opacity:0},[[225,170,0]]),pen({fill:wash,noStroke:true},[[225,170,0]]),pen(),rub(),
       ...Array.from({length:20},(_,i) => i%2 ? rub() : pen({},[[10+3*i,70,0],[120+3*i,80,100]])));
     const freehand = frame();
+    // Exercise the transition to reverse mask compositing, with and without
+    // a transparent stroke immediately after the eighth erasure.
+    const masks = [];
+    for (const opacity of [.53,0]) {
+      sheet = store.createSheet({first_turn:'xiaolong',width:128,height:128});
+      const tinted = i => ({kind:'vector',color:i%2?'#151590':'#ef5033',width:11.5,opacity:.53,
+        commands:[['M',10,50+2*i],['Q',64,87+i,100,50+i]]});
+      const erase = i => ({...cut,commands:[['M',23+4*i,20],['L',24+4*i,95]]});
+      save(...Array.from({length:8},(_,i)=>[tinted(i),erase(i)]).flat(),
+        {...tinted(8),opacity},erase(9),edit(17,{opacity:1}),tinted(4));
+      masks.push(['半透明笔迹与第九组擦除 · '+opacity,frame()]);
+    }
     sheet = store.createSheet({first_turn:'xiaolong',width:400,height:300});
     save(heart);
-    return [['跨轮改笔、扩纸与图层',vector],['手绘、透明度与交错擦除',freehand],['同一笔两段 Q',frame()]];
+    return [['跨轮改笔、扩纸与图层',vector],['手绘、透明度与交错擦除',freehand],...masks,['同一笔两段 Q',frame()]];
   } finally { store.close(); }
 }
 
@@ -94,7 +106,7 @@ await verify(async () => {
         if (n < player.count)
           for (const f of [.25,.75,.5]) player.render(n,f);
       }
-      if (first === 1) for (const fraction of [0,.25,.5,.75,1]) {
+      if (player.count === 1) for (const fraction of [0,.25,.5,.75,1]) {
         player.render(0,fraction);
         const rgba = pixels(actual);
         let left = 0, right = 0;
@@ -115,7 +127,7 @@ await verify(async () => {
     record(label,result);
     assert.deepEqual(result.diffs,[]);
     assert.equal(result.frames,strokes.length-first+7);
-    if (first === 1) {
+    if (strokes.length === 1) {
       const [blank,quarter,half,later,end] = result.phases;
       assert.equal(blank.left + blank.right + quarter.right + half.right,0);
       assert.ok(quarter.left > 0 && quarter.left < half.left);

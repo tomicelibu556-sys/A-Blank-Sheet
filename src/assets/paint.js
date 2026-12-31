@@ -161,13 +161,15 @@ function drawRuns(ctx, runs, size, reverse) {
   if (reverse) ctx.globalCompositeOperation = 'source-over';
 }
 
+const directRunLimit = 8;
+
 export function paintScene(ctx, strokes, size = ctx.canvas) {
   clear(ctx, size);
   const layers = paintLayers(strokes);
   for (const { runs, opacity } of layers) {
     if (!runs.length) continue;
     // Small scenes need no extra compositing buffer for the reverse pass.
-    const reverse = runs.length > 8 && runs.some(r=>r.mask);
+    const reverse = runs.length > directRunLimit && runs.some(r=>r.mask);
     if (opacity === 1 && !reverse) {
       drawRuns(ctx, runs, size);
       continue;
@@ -183,8 +185,10 @@ export function paintScene(ctx, strokes, size = ctx.canvas) {
   }
   // Replay can draw new ink on the top opaque layer without recomposing
   // earlier layers. Keep only the metadata, not the resolved geometry.
-  const { name, author, opacity } = layers.at(-1);
-  return { name, author, opacity };
+  const { name, author, opacity, runs } = layers.at(-1);
+  // A new stroke can add a run. Beyond the threshold a layer is flattened
+  // offscreen, so drawing over the previous white composite rounds differently.
+  return { name, author, opacity, canOverlay:opacity === 1 && runs.length < directRunLimit };
 }
 
 export function savePng(strokes, size) {

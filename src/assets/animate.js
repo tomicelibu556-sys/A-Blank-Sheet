@@ -145,9 +145,9 @@ export async function bindReplay(canvas) {
   const { strokes, turns } = data;
   const timeline = buildTimeline(strokes);
   const count = strokes.length;
-  let top = { name:'base', author:null, opacity:1 };
+  let top = { name:'base', author:null, canOverlay:true };
   function canOverlay(s) {
-    return !isEdit(s) && (s.layer ?? 'base') === top.name && top.opacity === 1
+    return !isEdit(s) && (s.layer ?? 'base') === top.name && top.canOverlay
       && (top.author === null || s.author === top.author);
   }
   let completed = 0, clock = 0, previous, frame = null;

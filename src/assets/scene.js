@@ -287,11 +287,17 @@ function runsForLayer(strokes) {
   return runs.reverse();
 }
 
+// A pen tap paints the pen dot, except for a fill-only brush. Fully invisible
+// records stay editable but must not split mask runs or change compositing.
+export const hasVisibleFill = s => s.fill?.opacity && (s.noStroke || s.points?.length !== 1);
+export const paintsInk = s => s.erase || (!s.noStroke && s.opacity !== 0) || hasVisibleFill(s);
+
 export function paintLayers(strokes) {
   const scene = resolveScene(strokes);
   const layers = [base, ...scene.layers].filter(l => l.visible && l.opacity > 0).sort(byDepth);
   const content = new Map(layers.map(l => [layerKey(l.author,l.name), []]));
   for (const s of scene.strokes) {
+    if (!paintsInk(s)) continue;
     const key = !s.layer || s.layer === 'base' ? layerKey(null,'base') : layerKey(s.author,s.layer);
     content.get(key)?.push(s);
   }

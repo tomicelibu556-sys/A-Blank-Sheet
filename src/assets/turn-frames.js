@@ -1,11 +1,6 @@
-import { resolveScene } from './scene.js';
+import { hasVisibleFill, paintsInk, resolveScene } from './scene.js';
 import { buildTimeline, prefixAt, vectorPrefix } from './animate.js';
 import { paintScene, paintStroke, whitePaper } from './paint.js';
-
-// A one-sample tap is a solid pen dot unless explicitly requested as a
-// fill-only dot. This matches paintStroke, including zero-opacity taps.
-const hasFill = s => s.fill?.opacity && (s.noStroke || s.points?.length !== 1);
-const paints = s => s.erase || (!s.noStroke && s.opacity !== 0) || hasFill(s);
 
 // Only paint data crosses the handoff. Never serialize a history event or a
 // layer object: both can contain private names, timing and previous revisions.
@@ -16,7 +11,7 @@ function paintData(ink) {
   else if (ink.noStroke || opacity === 0) out.noStroke = true;
   else Object.assign(out, { color, opacity });
   if (ink.closed || fill) out.closed = true;
-  if (hasFill(ink)) out.fill = {
+  if (hasVisibleFill(ink)) out.fill = {
     type:fill.type, colors:[...fill.colors], coords:[...fill.coords], opacity:fill.opacity
   };
   if (clip) out.clip = { x:clip.x, y:clip.y, width:clip.width, height:clip.height };
@@ -73,7 +68,7 @@ export function makeTurnFrames(strokes, firstSeq, size) {
     }
     const record = records.get(id);
     const { ink, layer } = record;
-    if (!hidden.has(id) && paints(ink)) {
+    if (!hidden.has(id) && paintsInk(ink)) {
       const meta = state(layer);
       if (layer.visible && layer.opacity) {
         // A cut only affects earlier paint in its own layer by the same
@@ -193,7 +188,7 @@ export function createTurnFrames({ base, steps, paths }, canvas) {
     return [...marks.values()].sort((a,b) => a.seq-b.seq);
   }
   function overlay(s) {
-    return !s.erase && (s.layer ?? 'base') === top.name && top.opacity === 1;
+    return !s.erase && (s.layer ?? 'base') === top.name && top.canOverlay;
   }
   function seek(n) {
     if (completed === n) return;
