@@ -640,3 +640,36 @@ test('手绘原页单独结画仍只用结画令牌，回执不带未提交笔�
   assert.equal((await form(s.base+'/finish',body,200)).text,result.text);
   assert.deepEqual(JSON.parse((await get(s.replay,200,xhr)).text).strokes,[]);
 });
+
+test('加密时仅关闭同一会话的指定普通试画，内嵌核对不再提供草稿页面',async t=>{
+  const {create,get,form}=await fixture(t);
+  const {base,fields,cookie}=await create('xiaolong');
+  const framed=meta('same-origin','navigate','iframe');
+  const old=await form(base+'/preview',{...fields,dsl},303,cookie);
+  const close={...fields,checks:old.location.split('/').at(-1)};
+  const foreign=(await get(base+'/turn')).cookie;
+  await form(base+'/retire-preview',close,200,foreign,framed);
+  await form(base+'/retire-preview',close,400,cookie);
+  await form(base+'/retire-preview',{...close,csrf:''},403,cookie,framed);
+  assert.ok((await get(old.location,200,{...meta(),cookie})).text.includes(dsl));
+  const retired=await form(base+'/retire-preview',close,200,cookie,framed);
+  assert.match(retired.headers['content-security-policy'],/frame-ancestors 'self'.*script-src 'none'; connect-src 'none'/);
+  assert.doesNotMatch(retired.text,/textarea|dsl|<script/);
+  await get(old.location,404,{...meta(),cookie});
+  await get(old.location+'.svg',404,{...img,cookie});
+  const input={...fields,dsl,inlineCheck:'1',clientPreview:fields.op_id};
+  const check=await form(base+'/preview',input,200,cookie,framed);
+  const token=check.text.match(/name="checked" content="([a-f0-9]{32})"/)[1];
+  const url=base+'/d/'+token;
+  assert.doesNotMatch(check.text,/textarea|dsl|<script/);
+  await get(url,404,{...meta(),cookie});
+  await get(url+'.svg',404,{...meta(),cookie});
+  await get(url+'.svg',404,{...img,cookie:foreign});
+  const prior=await get(url+'.svg',200,{...img,cookie});
+  const archive=await get(base+'/drafts?author=xiaolong');
+  assert.match(archive.headers['content-security-policy'],/frame-ancestors 'none'.*connect-src 'none'/);
+  assert.doesNotMatch(archive.text,/name="csrf"|name="op_id"|name="dsl"|id="committed"/);
+  await get(base+'/drafts?author=other',400);
+  await form(base+'/turn',{...fields,dsl,draft_id:token,action:'commitTurn'},303,cookie);
+  assert.equal((await get(base+'/canvas.svg?rev=1',200,img)).text,prior.text);
+});

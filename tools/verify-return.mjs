@@ -1,0 +1,175 @@
+// Exercise a real restored page, without Playwright's default BFCache opt-out.
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createServer } from '../src/server.mjs';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const app = createServer({port:0,filePath:':memory:'});
+const browser = await chromium.launch({channel:process.env.STUDIO_BROWSER || 'msedge',
+  headless:true,ignoreDefaultArgs:['--disable-back-forward-cache']});
+const context = await browser.newContext();
+context.setDefaultTimeout(10000);
+const out = process.argv[2], checks = [], errors = [];
+const record = text=>{console.log(text);checks.push(text);};
+const password = randomUUID();
+const text = 'PEN #249b73 16\nM 34,77\nQ 80,90 340,380';
+const batch = 'PEN 淡紫 4\nM 30,';
+const main = '[name=dsl]';
+const save = '#private-draft[data-state=saved]';
+const open = async page=>{await page.click('#private-draft'); await page.locator('#draft-key').waitFor();};
+async function unlock(page) {
+  await page.fill('#draft-key',password);
+  await page.click('#draft-accept');
+  await page.locator('#private-box').waitFor({state:'hidden'});
+  await page.locator(save).waitFor();
+}
+const form = 'button[formaction$="/preview"]';
+context.on('page',tab=>tab.on('pageerror',e=>errors.push(String(e))));
+const restored = [];
+await context.exposeFunction('paperRestored',kind=>restored.push(kind));
+await context.addInitScript(()=>{
+  addEventListener('pageshow',e=>{
+    if (e.persisted) window.paperRestored(location.pathname.split('/').at(-1));
+  });
+});
+try {
+  await app.start();
+  const page=await context.newPage();
+  await page.goto(app.url);
+  await page.fill('[name=title]','回到灯下 · 模拟画作');
+  await page.selectOption('[name=first_turn]','xiaolong');
+  await page.click('form[action="/sheets"] button');
+  await page.locator('#private-draft').waitFor();
+  const turn=page.url(), base=turn.slice(0,-5);
+  const sibling=await context.newPage();
+  await sibling.goto(turn);
+  await sibling.locator('#private-draft').waitFor();
+  await sibling.fill(main,'M 19,18\nL 120,240');
+  await sibling.click(form);
+  await sibling.locator('#draft-notice').waitFor();
+  const peerURL=sibling.url();
+  await page.fill(main,text);
+  await page.click('#append-open');
+  await page.fill('#batch-text',batch);
+  await page.click(form);
+  await page.locator('#draft-notice').waitFor();
+  const old=page.url();
+  assert.ok(old.includes('/d/'));
+  await page.goBack({waitUntil:'commit'});
+  await page.locator('#private-draft').waitFor();
+  assert.equal(await page.inputValue('#batch-text'),batch);
+  await page.click(form);
+  await page.locator('#draft-notice').waitFor();
+  const next=page.url();
+  assert.notEqual(old,next);
+  await open(page);
+  await page.fill('#draft-repeat',password);
+  await unlock(page);
+  await page.fill(main,text+'\n\nM 2,2\nL 3,3');
+  await page.click('#remove-last');
+  await page.locator(save).waitFor();
+  await page.click('#private-draft');
+  await page.click('#draft-leave');
+  await page.waitForURL(app.url+'/');
+  await page.goBack({waitUntil:'commit'});
+  await page.waitForFunction(()=>document.querySelector('#private-draft')?.textContent.includes('续画') &&
+    !document.documentElement.hidden);
+  assert.equal(await page.inputValue(main),'');
+  assert.equal(await page.inputValue('#batch-text'),'');
+  assert.equal(await page.evaluate(()=>Object.keys(sessionStorage).some(k=>k.startsWith('sheet:'))),false);
+  assert.ok(restored.includes('turn'),'本次浏览器未恢复 BFCache，不能作为通过证据');
+  record('普通试画转为加密稿后，真实后退缓存中更早的正文及追加框未显示或回写');
+  const probe=await context.newPage();
+  for (const url of [old,old+'.svg',next,next+'.svg']) assert.equal((await probe.goto(url)).status(),404);
+  assert.equal((await probe.goto(peerURL)).status(),200);
+  await probe.close();
+  record('先前普通试画及 SVG 链接已关闭，另一个窗口的独立核对仍可使用');
+
+  await open(page);
+  await unlock(page);
+  assert.equal(await page.inputValue(main),text);
+  assert.equal(await page.inputValue('#batch-text'),batch);
+  await page.click('#redo-last');
+  assert.equal(await page.inputValue(main),text+'\n\nM 2,2\nL 3,3');
+  await page.locator(save).waitFor();
+  const admin=await context.newPage();
+  await admin.goto(base+'/notes?author=xiaolong');
+  await admin.click('a[href*="/drafts?"]');
+  await admin.fill('#draft-key',password);
+  await admin.goBack({waitUntil:'commit'});
+  await admin.locator('a[href*="/drafts?"]').waitFor();
+  await admin.goForward({waitUntil:'commit'});
+  await admin.locator('#draft-key').waitFor();
+  assert.equal((await admin.inputValue('#draft-key')).length,0);
+  assert.ok(restored.includes('drafts'));
+  record('重新解锁后可以重做撤销的末笔，草稿管理页后退再前进时口令已清空');
+
+  await page.fill(main,text+'\n\nM 2,2\nL 60,3');
+  await page.locator(save).waitFor();
+  await admin.fill('#draft-key',password);
+  await admin.click('#draft-delete');
+  await admin.getByText(/这份草稿在别处更新了/).waitFor();
+  await admin.reload();
+  await admin.fill('#draft-key',password);
+  admin.once('dialog',d=>d.accept());
+  await admin.click('#draft-delete');
+  await admin.getByText(/还没有保存这张纸的草稿/).waitFor();
+  await page.click('#private-draft');
+  await page.click('#draft-leave');
+  await page.waitForURL(app.url+'/');
+  await page.goto(turn);
+  await open(page);
+  await unlock(page);
+  assert.equal(await page.inputValue(main),text+'\n\nM 2,2\nL 60,3');
+  assert.deepEqual(errors,[]);
+  record('旧列表不能移除更新后的草稿，经新列表主动删除后，仍打开的原页选择保存离开会另存一份');
+  const fromBack=await context.newPage();
+  await fromBack.goto(turn);
+  await fromBack.locator('#private-draft').waitFor();
+  await fromBack.fill(main,text);
+  await fromBack.click(form);
+  await fromBack.locator('#draft-notice').waitFor();
+  const backURL=fromBack.url();
+  await fromBack.goBack({waitUntil:'commit'});
+  await open(fromBack);
+  await fromBack.selectOption('#draft-list','');
+  await fromBack.fill('#draft-repeat',password);
+  await unlock(fromBack);
+  assert.equal((await admin.goto(backURL)).status(),404);
+  record('从普通核对页先后退再加密，原试画链接也已关闭');
+  const full=await context.newPage();
+  await full.addInitScript(()=>{
+    Storage.prototype.setItem=()=>{throw new DOMException('simulated','QuotaExceededError');};
+  });
+  await full.goto(turn);
+  await full.locator('#private-draft').waitFor();
+  await full.fill(main,text);
+  await full.click(form);
+  await full.locator('#draft-notice').waitFor();
+  const first=full.url();
+  await full.reload();
+  await full.locator('#private-draft').waitFor();
+  await full.fill(main,text+'\n\nM 5,5\nL 9,9');
+  await full.click(form);
+  await full.locator('#draft-notice').waitFor();
+  const second=full.url();
+  assert.equal((await admin.goto(first)).status(),200);
+  await open(full);
+  await full.selectOption('#draft-list','');
+  await full.fill('#draft-repeat',password);
+  await unlock(full);
+  for (const url of [first,second]) assert.equal((await admin.goto(url)).status(),404);
+  assert.equal((await admin.goto(peerURL)).status(),200);
+  assert.deepEqual(errors,[]);
+  record('页签暂存已满，刷新过的普通试画 A、B 仍一并关闭，另一窗口仍可使用');
+  if (out) {
+    mkdirSync(out,{recursive:true});
+    writeFileSync(join(out,'evidence.json'),JSON.stringify({browser:browser.version(),checks},null,2));
+  }
+} finally {
+  await browser.close();
+  await app.close();
+}

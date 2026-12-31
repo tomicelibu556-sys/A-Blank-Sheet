@@ -29,16 +29,16 @@ const human = sheet_id => ({sheet_id, op_id:randomUUID(), action:'commitTurn', e
   author:'human', strokes:[dot,dot], now:1000});
 const error = (code, statusCode = 409) => e => e instanceof StoreError && e.code === code && e.statusCode === statusCode;
 
-test('SQLite 初始化版本、WAL、九张 STRICT 表与索引', t => {
+test('SQLite 初始化版本、WAL、十张 STRICT 表与索引', t => {
   const { filePath } = fixture(t);
   const sql = new DatabaseSync(filePath);
   try {
-    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,4);
+    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,5);
     assert.equal(sql.prepare('PRAGMA journal_mode').get().journal_mode,'wal');
     assert.deepEqual(sql.prepare('PRAGMA table_list').all().filter(r=>r.strict).map(r=>r.name).sort(),
-      ['covers','notes','operations','paper_sizes','sheets','strokes','turns','unseen_turns','watch_settings']);
+      ['covers','notes','operations','paper_sizes','sheets','strokes','studio','turns','unseen_turns','watch_settings']);
     assert.equal(sql.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name IN ('operations_create_once','sheets_album')").get().n,2);
-    for (const v of [5,0]) {
+    for (const v of [6,0]) {
       sql.exec('PRAGMA user_version=' + v);
       assert.throws(()=>openStore({filePath}),error('DB_VERSION',500));
     }
@@ -123,7 +123,7 @@ test('独立结画不产生空回合', t => {
   assert.equal(db.getReplay(id).turns.length,1);
 });
 
-test('v1 迁移只增尺寸表，旧画作、原始采样和旧回执不重写，可幂等续画', t => {
+test('v1 迁移只新增表，旧画作、原始采样和旧回执不重写，可幂等续画', t => {
   const { db, connect } = fixture(t);
   const create = { title: '旧纸', op_id: randomUUID() };
   const sheet = db.createSheet(create);
@@ -131,14 +131,14 @@ test('v1 迁移只增尺寸表，旧画作、原始采样和旧回执不重写�
   const frame = db.getFrame(sheet.id);
   const sql = connect();
   // Recreate v1 on this test database. Its four tables use the same schema.
-  sql.exec(`DROP TABLE unseen_turns; DROP TABLE watch_settings; DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
+  sql.exec(`DROP TABLE studio; DROP TABLE unseen_turns; DROP TABLE watch_settings; DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
     UPDATE operations SET receipt=json_remove(receipt,'$.width','$.height');
     PRAGMA user_version=1;`);
   const rows = () => ['sheets','turns','strokes','operations'].map(table =>
     sql.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
   const before = rows();
   const upgraded = connect(openStore);
-  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,4);
+  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,5);
   assert.deepEqual(upgraded.getFrame(sheet.id), frame);
   assert.deepEqual(upgraded.createSheet(create), sheet);
   assert.deepEqual(upgraded.applyOperation(op), committed);
@@ -370,4 +370,26 @@ test('先看落笔仅影响开启之后的交棒，设置、成品待看、重�
   assert.equal(db.lastTurn(a.id).first_seq,3);
   assert.deepEqual(db.getSheet(a.id),second);
   assert.equal(db.getReplay(b.id).turns.length,1);
+});
+
+test('新编辑和复制按规范入库，客户端附带的擦痕数据不影响笔迹、回执或归属',t=>{
+  const {db,connect}=fixture(t);
+  const {id}=db.createSheet();
+  const extra={author:'xiaolong',cutOnly:true,cuts:[{seq:2}],cutAfter:20,followCuts:false};
+  const ink={...dot,width:5,points:[[100,200,0],[500,200,200]]};
+  const cut={kind:'freehand',erase:true,width:18,start_ms:210,points:[[190,200,0]]};
+  const edit={kind:'edit',targets:[1],patch:{dy:60}};
+  const copy={kind:'copy',targets:[1],patch:{dy:60}};
+  const strokes=[ink,cut,edit,copy];
+  const op={...human(id),strokes};
+  const saved=db.applyOperation({...op,strokes:strokes.map(s=>({...s,...extra}))});
+  assert.deepEqual(db.applyOperation(op),saved);
+  const rows=connect().prepare('SELECT ink FROM strokes WHERE sheet_id=? ORDER BY seq').all(id)
+    .map(row=>JSON.parse(row.ink));
+  assert.deepEqual(rows,[ink,cut,{...edit,followCuts:true},{...copy,followCuts:true}]);
+  const history=db.getFrame(id).strokes;
+  assert.ok(history.every(s=>s.author==='human'));
+  const bad={...op,op_id:randomUUID(),author:'xiaolong',expected_revision:1,strokes:[{...edit,...extra}]};
+  assert.throws(()=>db.applyOperation(bad),error('INVALID_TARGET',422));
+  assert.deepEqual(db.getFrame(id).strokes,history);
 });

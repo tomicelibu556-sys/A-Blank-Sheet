@@ -1,5 +1,5 @@
-// Browser drafts belong to one tab and one unchanged paper. Never use a
-// shared origin-wide storage key, a URL, or a drawing-history row for these.
+// Ordinary plaintext drafts belong to one tab and one unchanged paper.
+// Opting into encrypted storage (private-draft.js) retires this tab copy.
 export function tabDraft(sheetId, author, revision) {
   // Another window can advance the paper while this tab has unsent work.
   // Opening a newer revision (even as the same artist) never acknowledges it.

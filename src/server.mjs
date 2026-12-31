@@ -10,11 +10,11 @@ import { parseTurnDsl } from './dsl.mjs';
 import { renderCanvasSvg, renderGuideSvg } from './svg.mjs';
 import { appendTurn } from './assets/scene.js';
 import { makeTurnFrames } from './assets/turn-frames.js';
-import { openStore, StoreError } from './store.mjs';
+import { DB_VERSION, openStore, StoreError } from './store.mjs';
 import * as html from './html.mjs';
 
 const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'drafts',
-  'turn-player', 'turn-frames', 'hold', 'turn-tools', 'window-guard'].map(name => [
+  'turn-player', 'turn-frames', 'hold', 'turn-tools', 'window-guard', 'vault', 'private-draft'].map(name => [
   `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
 ]));
 for (const name of ['dsl', 'protocol']) {
@@ -40,11 +40,13 @@ function send(res, status, body, type = 'text/html', active = false) {
   const imports = active === 'controls' ? [...assets.keys()]
     .filter(path=>!['controls','draw','animate','turn-player','turn-frames'].some(name=>path==='/assets/'+name+'.js'))
     .map(assetURL).join(' ') : '';
-  const framing = active === 'embedded' ? "frame-ancestors 'self'; " : "frame-ancestors 'none'; ";
+  const framing = ['embedded','check'].includes(active) ? "frame-ancestors 'self'; " : "frame-ancestors 'none'; ";
   const frames = active === 'controls' || active === 'draw' ? "frame-src 'self'; " : '';
   res.writeHead(status, {
     ...headers, 'Content-Type': type + '; charset=utf-8',
     'Content-Security-Policy': policy + framing + frames + (active === 'controls' ? `script-src '${integrity}' ${imports}; connect-src 'none'`
+      : active === 'check' ? "script-src 'none'; connect-src 'none'"
+      : active === 'archive' ? `script-src ${['/assets/private-draft.js','/assets/vault.js','/assets/window-guard.js','/assets/drafts.js','/protocol.mjs'].map(assetURL).join(' ')}; connect-src 'none'`
       : active === 'guard' ? `script-src ${['/assets/window-guard.js','/assets/drafts.js','/protocol.mjs'].map(assetURL).join(' ')}; connect-src 'none'`
       : active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
     ...res.getHeaders(),
@@ -168,10 +170,10 @@ async function beforeMigration(path) {
   const source = new DatabaseSync(path, {readOnly:true});
   try {
     const version = source.prepare('PRAGMA user_version').get().user_version;
-    if (![1,2,3].includes(version)) return;
+    if (version < 1 || version >= DB_VERSION) return;
     const dir = join(dirname(path),'backups');
     mkdirSync(dir,{recursive:true});
-    const name = 'before-v4-'+new Date().toISOString().replaceAll(':','-')+'-'+randomId()+'.sqlite';
+    const name = 'before-v'+DB_VERSION+'-'+new Date().toISOString().replaceAll(':','-')+'-'+randomId()+'.sqlite';
     const dest = join(dir,name);
     await backup(source,dest);
     const copy = new DatabaseSync(dest,{readOnly:true});
@@ -195,7 +197,7 @@ export function createServer({
   let store, secret, actualPort = port;
   const sign = (...parts) => createHmac('sha256', secret).update(JSON.stringify(parts)).digest('hex');
   const config = (sheet, action) => ({
-    sheet, op_id: randomUUID(), csrf: sign(sheet.id, action, sheet.revision),
+    sheet, studioId: store.studioId, op_id: randomUUID(), csrf: sign(sheet.id, action, sheet.revision),
   });
 
   // Cookie possession only selects a draft namespace. Every POST also needs a signed token.
@@ -217,8 +219,15 @@ export function createServer({
     if (!isDraftId(key) || d?.id !== id || d.owner !== owner) onMissing();
     return d;
   }
-  function saveDraft(res, sheet, owner, input, strokes, slot) {
+  function saveDraft(res, sheet, owner, input, strokes, slot, inline = false, parentKey) {
     const expires = prune() + draftTtlMs;
+    // A refreshed ordinary preview can acquire a new slot. When tab storage
+    // is unavailable, retain the live ancestors needed to close earlier URLs
+    // on opt-in. No plaintext is duplicated and no other slot can read them.
+    const parent = !inline && isDraftId(parentKey) && drafts.get(parentKey);
+    const ancestors = parent && !parent.inline && parent.id === sheet.id &&
+      parent.revision === sheet.revision && parent.owner === owner
+      ? [...parent.ancestors,parentKey].filter(key=>drafts.has(key)) : [];
     // Rechecking one tab must not retire a sibling tab's valid preview.
     // The slot only narrows replacement. It never authorizes a read.
     for (const [key, draft] of drafts) {
@@ -235,7 +244,10 @@ export function createServer({
       drafts.delete(key);
     }
     const key = randomId();
-    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, slot, input, strokes, expires, weight });
+    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, slot, input, strokes, expires, weight, inline, ancestors });
+    // The editor that holds an unlocked browser key must survive a manual
+    // check. Give that same-origin POST frame only a short-lived receipt.
+    if (inline) return send(res,200,`<!doctype html><meta name="checked" content="${key}">`,'text/html','check');
     redirect(res, `/s/${sheet.id}/d/${key}`);
   }
 
@@ -282,6 +294,10 @@ export function createServer({
     }
     if (last?.pending && ['canvas.svg','frame.svg','api/replay'].includes(route))
       fail(409, 'NOT_REVEALED', '请先从画册接棒。');
+    if (route === 'drafts') {
+      if (!['human','xiaolong'].includes(query.author)) fail();
+      return page(res, html.renderDrafts({ sheet, author:query.author, studioId:store.studioId }), 'archive');
+    }
     if (route === 'notes') {
       const author = query.author ?? sheet.current_turn ?? 'human';
       if (!['human','xiaolong'].includes(author)) fail();
@@ -332,6 +348,7 @@ export function createServer({
     if (!draft) missing();
     res.setHeader('Referrer-Policy', 'origin');
     const d = lookup(id, draft[1], session(req, res));
+    if (d.retired || (d.inline && (!draft[2] || header(req,'sec-fetch-dest')!=='image'))) missing();
     if (d.revision !== sheet.revision) stale();
     if (draft[2]) {
       if (!d.strokes) missing();
@@ -374,6 +391,23 @@ export function createServer({
       if (human && typeof body.csrf === 'string' && /^[0-9a-f]{64}$/.test(body.csrf))
         return json(res, 403, { code: 'CSRF_EXPIRED', csrf: token });
       expired();
+    }
+    if (route === 'retire-preview') {
+      // An ordinary check used a navigable URL. Once protected, revoke its
+      // HTML and image without touching any sibling slot or invalidating an
+      // already open editor's ability to submit its exact checked content.
+      const checks = new Set(body.checks?.split(','));
+      if (header(req,'sec-fetch-dest') !== 'iframe' || !checks.size || checks.size > LIMITS.MAX_DRAFTS*2+1 ||
+          [...checks].some(key=>!isDraftId(key) && !isOperationId(key))) fail();
+      const owner = session(req,res);
+      for (const [key,d] of drafts) {
+        if (d.id === id && d.revision === revision && d.owner === owner &&
+            !d.inline && (checks.has(key) || checks.has(d.slot))) {
+          d.retired = true;
+          for (const prior of d.ancestors) if (drafts.has(prior)) drafts.get(prior).retired = true;
+        }
+      }
+      return send(res,200,'<!doctype html><meta name="checked" content="retired">','text/html','check');
     }
     function commit(action, strokes) {
       if (route !== 'finish' && !['commitTurn', 'commitAndFinish'].includes(action)) fail();
@@ -425,7 +459,9 @@ export function createServer({
       }
       throw e;
     }
-    return saveDraft(res, sheet, owner, input, parsed.strokes, slot);
+    const inline = body.inlineCheck === '1' && header(req,'sec-fetch-dest') === 'iframe'
+      && header(req,'sec-fetch-mode') === 'navigate' && isOperationId(slot);
+    return saveDraft(res, sheet, owner, input, parsed.strokes, slot, inline, body.clientParent);
   }
 
   async function handle(req, res) {
@@ -466,10 +502,15 @@ export function createServer({
     if (!match || !isSheetId(match[1]) || (!api && match[2].includes('/') && !match[2].startsWith('d/'))) missing();
     const [, id, suffix] = match, route = api ? 'api/' + suffix : suffix;
     if (isGet) return get(req, res, id, route, parameters(search));
-    if (!['view', 'preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'reveal', 'api/human-turn'].includes(route)) missing();
+    if (!['view', 'preview', 'retire-preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'reveal', 'api/human-turn'].includes(route)) missing();
     try {
       return post(req, res, id, route, body);
     } catch (error) {
+      if (error instanceof StoreError && route === 'preview' && body.inlineCheck === '1'
+          && header(req,'sec-fetch-dest') === 'iframe') {
+        const reason = error.statusCode === 409 ? 'stale' : 'failed';
+        return send(res,error.statusCode,`<!doctype html><meta name="checked" content="${reason}">`,'text/html','check');
+      }
       // Native form submission can race the other window's handoff. Even
       // without a broadcast, return the submitted text to this tab only.
       if (error instanceof StoreError && error.statusCode === 409 && ['view','preview','turn'].includes(route)) {

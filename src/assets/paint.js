@@ -92,16 +92,78 @@ function buffer(canvas, size) {
   return canvas && canvas.width === size.width && canvas.height === size.height ? canvas : newPaper(size);
 }
 
-function alphaMask(head, size, cursors) {
+function ordinary(head) {
+  while (head?.matrix) head = head.next;
+  return head;
+}
+
+// Walking backwards, a recently moved early stroke can skip cuts required
+// by the strokes above it. Find the suffix still shared by all remaining
+// runs of that artist, so even a very long later eraser is painted once.
+function sharedTails(runs) {
+  const latest = new Map(), tails = new Map();
+  for (const run of runs) {
+    const suffix = ordinary(run.mask);
+    if (!suffix) continue;
+    const prior = latest.get(suffix.stroke.author);
+    if (prior && prior.stroke.seq > suffix.stroke.seq) tails.set(run,prior);
+    else latest.set(suffix.stroke.author,suffix);
+  }
+  return tails;
+}
+
+function ordinaryMask(head, shared, size, cursors) {
   const author = head.stroke.author;
-  const previous = cursors?.get(author);
-  const index = previous?.index ?? cursors?.size ?? 0;
-  const mask = masks[index] = buffer(masks[index],size);
-  const ctx = mask.getContext('2d');
-  if (!previous) clear(ctx, size);
-  for (let e = head; e !== previous?.head; e = e.next) paintStroke(ctx, e.stroke);
-  cursors?.set(author,{ head, index });
-  return mask;
+  if (!cursors.has(author)) cursors.set(author,{index:1+cursors.size*2});
+  const state = cursors.get(author);
+  const tail = shared ?? head;
+  const base = masks[state.index] = buffer(masks[state.index],size);
+  const ctx = base.getContext('2d');
+  if (!state.head) clear(ctx,size);
+  for (let e = tail; e !== state.head; e = e.next) paintStroke(ctx,e.stroke);
+  state.head = tail;
+  if (!shared) return base;
+  // Only out-of-order runs need a second cursor. Keep ordinary interleaved
+  // strokes incremental even when an early edit delays the shared cursor.
+  const i = state.index+1;
+  const branch = masks[i] = buffer(masks[i],size);
+  const dst = branch.getContext('2d');
+  if (!state.branch || state.branch.stroke.seq < head.stroke.seq || state.branch.stroke.seq > tail.stroke.seq) {
+    dst.clearRect(0,0,size.width,size.height);
+    dst.drawImage(base,0,0);
+    state.branch = tail;
+  }
+  for (let e = head; e !== state.branch; e = e.next) paintStroke(dst,e.stroke);
+  state.branch = head;
+  return branch;
+}
+
+function alphaMask(head, size, cursors, rect, shared) {
+  const suffix = ordinary(head);
+  let tail;
+  if (cursors && suffix) {
+    tail = ordinaryMask(suffix,shared,size,cursors);
+    if (suffix === head) return tail;
+  }
+  // Never accumulate a carried cut in another stroke's mask.
+  const scratch = masks[0] = buffer(masks[0],size);
+  const ctx = scratch.getContext('2d');
+  if (tail) {
+    ctx.clearRect(...rect);
+    ctx.drawImage(tail,...rect,...rect);
+  } else {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(...rect);
+  }
+  for (let e = head; e !== (tail ? suffix : undefined); e = e.next) {
+    if (e.matrix) {
+      ctx.save();
+      ctx.transform(...e.matrix);
+      paintStroke(ctx,e.stroke);
+      ctx.restore();
+    } else paintStroke(ctx,e.stroke);
+  }
+  return scratch;
 }
 
 // Bounds include control points, square caps and the soft-edge halo. Avoid
@@ -128,9 +190,8 @@ function runBounds(strokes, size) {
 }
 
 function drawRuns(ctx, runs, size, reverse) {
-  // Walking backwards, each mask only adds earlier cuts to the previous
-  // mask by that artist. This avoids drawing the same eraser O(n) times.
   const cursors = reverse ? new Map() : null;
+  const tails = reverse ? sharedTails(runs) : null;
   for (let i=0; i<runs.length; i++) {
     const run = runs[reverse ? runs.length-1-i : i];
     if (!run.mask && (!reverse || i === 0)) {
@@ -143,7 +204,7 @@ function drawRuns(ctx, runs, size, reverse) {
     tmp.clearRect(...rect);
     for (const s of run.strokes) paintStroke(tmp, s);
     if (run.mask) {
-      const mask = alphaMask(run.mask,size,cursors);
+      const mask = alphaMask(run.mask,size,cursors,rect,tails?.get(run));
       if (reverse) {
         tmp.save();
         tmp.beginPath();

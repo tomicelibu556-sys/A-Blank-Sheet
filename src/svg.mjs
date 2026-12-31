@@ -75,13 +75,21 @@ function compose(strokes, sheet, background) {
   // Each mask is a suffix of one artist's erasers on one layer. Reuse
   // balanced groups of 1, 2, 4, ... paths across overlapping masks, keeping
   // reference depth logarithmic and avoiding a quadratic SVG document.
-  const suffixes = new Map();
+  const suffixes = new Map(), paths = new Map();
   let cutId = 0;
   const use = id => `<use href="#${id}"/>`;
   function cutGroup(body) {
     const id = 'e' + cutId++;
     definitions.push(`<g id="${id}">${body}</g>`);
     return id;
+  }
+  function eraser(node) {
+    if (!node.matrix) return cutGroup(shape(node.stroke));
+    // Keep the curve and its original paper clip together. A long eraser
+    // copied to many positions needs just one path in the document.
+    if (!paths.has(node.stroke)) paths.set(node.stroke,cutGroup(shape(node.stroke)));
+    const ref = use(paths.get(node.stroke));
+    return cutGroup(`<g transform="matrix(${node.matrix.join(' ')})">${ref}</g>`);
   }
   function maskUses(head) {
     const pending = [];
@@ -93,7 +101,7 @@ function compose(strokes, sheet, background) {
     let tail = suffixes.get(p);
     while (pending.length) {
       const node = pending.pop();
-      let size = 1, id = cutGroup(shape(node.stroke));
+      let size = 1, id = eraser(node);
       while (tail?.size === size) {
         id = cutGroup(use(id) + use(tail.id));
         size *= 2;

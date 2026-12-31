@@ -20,7 +20,7 @@ function sampleSource(surface) {
   return live && !live.hidden ? live : surface;
 }
 
-export function bindView(surface, { drawing = false, locked = () => false, selecting = () => false, hit } = {}) {
+export function bindView(surface, { drawing = false, locked = () => false, selecting = () => false, hit, moved } = {}) {
   const view = surface.closest('.viewport'), paper = view.querySelector('.paper');
   const width = +view.dataset.w, height = +view.dataset.h;
   const pan = byId('pan'), guide = byId('guide'), grid = byId('grid');
@@ -37,7 +37,8 @@ export function bindView(surface, { drawing = false, locked = () => false, selec
     y = constrain(y, h, view.clientHeight);
     Object.assign(paper.style, { width: w + 'px', height: h + 'px', transform: `translate(${x}px,${y}px)` });
     byId('zoom-label').textContent = Math.round(100 * scale) + '%';
-    if (viewport) viewport.value = [scale / fitScale(), (view.clientWidth/2-x)/w, (view.clientHeight/2-y)/h].join(',');
+    if (viewport) viewport.value = position();
+    moved?.();
   }
   const fitScale = () => Math.min((view.clientWidth - 16) / width, (view.clientHeight - 16) / height);
   function fit(factor = 1, cx = .5, cy = .5) {
@@ -179,10 +180,14 @@ export function bindView(surface, { drawing = false, locked = () => false, selec
   for (const type of ['pointerup','pointercancel','lostpointercapture'])
     view.addEventListener(type, e => { if (drag?.id === e.pointerId) release(); });
   window.addEventListener('blur', () => { release(); space = false; cursor(); });
-  const saved = viewport?.value.split(',').map(Number);
-  if (saved?.length === 3 && saved.every(Number.isFinite) && saved.slice(1).every(n => n >= 0 && n <= 1))
-    fit(...saved);
-  else fit(Number(view.dataset.zoom));
+  function restore(position) {
+    const saved = position?.split(',').map(Number);
+    if (saved?.length === 3 && saved.every(Number.isFinite) && saved.slice(1).every(n => n >= 0 && n <= 1))
+      fit(...saved);
+    else fit(Number(view.dataset.zoom));
+  }
+  const position = () => [scale / fitScale(), (view.clientWidth/2-x)/(width*scale), (view.clientHeight/2-y)/(height*scale)].join(',');
+  restore(viewport?.value);
   let previous = [view.clientWidth, view.clientHeight];
   new ResizeObserver(() => {
     if (view.clientWidth <= 16 || view.clientHeight <= 16) return;
@@ -193,7 +198,7 @@ export function bindView(surface, { drawing = false, locked = () => false, selec
       fit(factor,cx,cy);
     }
   }).observe(view);
-  return { panning, pen() { pan.ariaPressed = 'false'; cursor(); } };
+  return { panning, position, restore, pen() { pan.ariaPressed = 'false'; cursor(); } };
 }
 
 export function parseColor(input) {

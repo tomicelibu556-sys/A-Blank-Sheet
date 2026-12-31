@@ -1,4 +1,4 @@
-import { appendTurn, resolveScene } from './assets/scene.js';
+import { appendTurn, currentInk, resolveScene } from './assets/scene.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -87,6 +87,14 @@ const watchSchema = `
   ) STRICT;
   PRAGMA user_version=4;
 `;
+// v5 also marks the first reader that understands stroke-relative erasure.
+// Older programs must decline the file instead of silently drawing wrong cuts.
+export const DB_VERSION = 5;
+const studioSchema = `
+  CREATE TABLE studio (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT;
+  INSERT INTO studio VALUES(1,lower(hex(randomblob(16))));
+  PRAGMA user_version=5;
+`;
 const selectSheet = `SELECT sheets.*, COALESCE(p.width, ${CANVAS.width}) AS width,
   COALESCE(p.height, ${CANVAS.height}) AS height FROM sheets
   LEFT JOIN paper_sizes p ON p.sheet_id = sheets.id AND p.after_seq = (
@@ -128,17 +136,21 @@ export function openStore({ filePath }) {
       throw error;
     }
   }
+  let studioId;
   try {
     db.exec('PRAGMA busy_timeout=1000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
     transaction(() => {
       const { user_version } = db.prepare('PRAGMA user_version').get();
       if (user_version === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get())
         db.exec(schema);
-      else if (![1,2,3,4].includes(user_version))
+      else if (user_version < 1 || user_version > DB_VERSION)
         throw new StoreError(500, 'DB_VERSION', '数据库版本不匹配。');
       if (user_version < 2) db.exec(paperSchema);
       if (user_version < 3) db.exec(albumSchema);
       if (user_version < 4) db.exec(watchSchema);
+      if (user_version < 5) db.exec(studioSchema);
+      studioId = db.prepare('SELECT id FROM studio WHERE singleton=1').get()?.id;
+      if (!studioId) throw new StoreError(500, 'DB_VERSION', '画册标识缺失。');
     });
   } catch (error) {
     db.close();
@@ -360,7 +372,9 @@ export function openStore({ filePath }) {
       if (!parsed.ok) error = new StoreError(422, parsed.error.code, parsed.error.message);
       else strokes = parsed.strokes;
     }
-    const inks = error ? [] : strokes.map(s => JSON.stringify(s));
+    // Stamp only normalized storage records, never the operation fingerprint.
+    // A retry of a pre-upgrade operation must return its original receipt.
+    const inks = error ? [] : strokes.map(s => JSON.stringify(currentInk(s)));
     return mutate(id, op_id, error ?? { action, author, expected_revision, strokes }, now, at => {
       const sheet = getSheet(id);
       checkTurn(sheet, author, expected_revision);
@@ -384,7 +398,7 @@ export function openStore({ filePath }) {
     });
   }
 
-  return { createSheet, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,
+  return { studioId, createSheet, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,
     album, setCover, notes, saveNote, watchSettings, setWatch, lastTurn, reveal,
     applyOperation, close: () => db.close() };
 }

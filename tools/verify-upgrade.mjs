@@ -13,6 +13,7 @@ import { openStore } from '../src/store.mjs';
 import { page, verify, record, capture, image, pixels, preview, pass, loaded, draw, click } from './browser-session.mjs';
 
 await verify(async()=>{
+  await checkV4();
   const tag = 'baseline-before-color-layers-20261231';
   const root = mkdtempSync(join(tmpdir(),'sheet-v2-')), filePath = join(root,'demo.sqlite');
   const app = createServer({port:0, filePath});
@@ -49,7 +50,7 @@ await verify(async()=>{
     const copy=readdirSync(join(root,'backups')).find(n=>n.endsWith('.sqlite'));
     assert.deepEqual(query(join(root,'backups',copy)),original);
     const migrated=query(filePath);
-    assert.equal(migrated.version,4);
+    assert.equal(migrated.version,5);
     assert.deepEqual(migrated.tables,original.tables);
     const db=openStore({filePath});
     try {
@@ -83,3 +84,77 @@ await verify(async()=>{
     rmSync(root,{recursive:true,force:true});
   }
 });
+
+// Recreate an actual v4 edit whose gap stayed on the page, and a v4 copy
+// without a gap. Only the NEXT edit should take the visible gap along.
+async function checkV4() {
+  const release = '8f067f2b8bc0c40a68abf76cc04d05e9fd5c729c';
+  const root = mkdtempSync(join(tmpdir(),'sheet-v4-')), filePath = join(root,'v4.sqlite');
+  const app = createServer({port:0,filePath});
+  try {
+    mkdirSync(join(root,'assets'));
+    for (const name of ['protocol.mjs','dsl.mjs','svg.mjs','assets/scene.js','store.mjs'])
+      writeFileSync(join(root,name),execFileSync('git',['show',release+':src/'+name]));
+    const from = name=>import(pathToFileURL(join(root,name)));
+    const legacy = await from('store.mjs');
+    const {renderCanvasSvg} = await from('svg.mjs');
+    const {parseTurnDsl} = await from('dsl.mjs');
+    const old = legacy.openStore({filePath});
+    const {id}=old.createSheet({title:'会移动的缺口 · v4 模拟画作',first_turn:'xiaolong'});
+    const first = {sheet_id:id,author:'xiaolong',expected_revision:0,action:'commitTurn',op_id:randomUUID(),
+      strokes:parseTurnDsl('PEN 松绿 30\nM 100,200\nL 340,200\n\nERASE 48\nM 200,200\n\nEDIT 1\nMOVE 60,0\n\nCOPY 1\nMOVE 0,160').strokes};
+    let receipt, before, svg;
+    try {
+      receipt=old.applyOperation(first);
+      old.applyOperation({sheet_id:id,author:'human',expected_revision:1,action:'commitTurn',op_id:randomUUID(),
+        strokes:[{kind:'freehand',points:[[720,90,0],[720,610,440]],start_ms:0,width:14,color:'#d37c4c'}]});
+      old.setCover({sheet_id:id,hidden:true,version:0});
+      old.setWatch({author:'xiaolong',enabled:true,version:0});
+      old.saveNote({sheet_id:id,note_id:randomUUID(),author:'human',version:0,text:'旧版的墨迹'});
+      before=old.getFrame(id);
+      svg=renderCanvasSvg(before);
+    } finally { old.close(); }
+    function rows(path,version) {
+      const db=new DatabaseSync(path,{readOnly:true});
+      try {
+        assert.equal(db.prepare('PRAGMA user_version').get().user_version,version);
+        return ['sheets','operations','strokes','turns','paper_sizes','covers','notes','watch_settings','unseen_turns']
+          .map(name=>db.prepare('SELECT * FROM '+name+' ORDER BY rowid').all());
+      } finally { db.close(); }
+    }
+    const original=rows(filePath,4);
+    await app.start();
+    const backup=readdirSync(join(root,'backups')).find(name=>name.startsWith('before-v5-') && name.endsWith('.sqlite'));
+    assert.deepEqual(rows(join(root,'backups',backup),4),original);
+    assert.deepEqual(rows(filePath,5),original);
+    const current=openStore({filePath});
+    try {
+      assert.deepEqual(current.getFrame(id),before);
+      assert.deepEqual(current.applyOperation(first),receipt);
+    } finally { current.close(); }
+    assert.throws(()=>legacy.openStore({filePath}),e=>e.code==='DB_VERSION');
+    const base=app.url+'/s/'+id;
+    await page.route('**/v4-demo.svg',r=>r.fulfill({contentType:'image/svg+xml',body:svg}));
+    await page.goto(base+'/turn');
+    await loaded();
+    const originalPixels=await pixels(image,[[200,200],[260,200],[200,360]]);
+    assert.deepEqual(originalPixels.sample,['ffffff','0f766e','0f766e']);
+    await page.locator(image).evaluate(el=>{el.src='/v4-demo.svg';});
+    assert.deepEqual((await pixels(image,[])).hash,originalPixels.hash);
+    await page.reload();
+    await loaded();
+    await preview('EDIT 1\nMOVE 0,70\n\nCOPY 1\nMOVE 270,0');
+    const moved=await pixels(image,[[200,270],[260,270],[470,270],[530,270],[200,360],[720,270]]);
+    assert.deepEqual(moved.sample,['ffffff','0f766e','ffffff','0f766e','0f766e','d37c4c']);
+    await pass('xiaolong',true);
+    await page.goto(base+'/replay?stroke=5');
+    assert.equal((await pixels(image,[])).hash,originalPixels.hash);
+    await page.goto(base+'/replay?stroke=7');
+    assert.equal((await pixels(image,[])).hash,moved.hash);
+    record('真实 v4 旧版九表、备份、重试回执、历史像素不变，旧程序拒读 v5，新编辑保留旧缺口',
+      {before:originalPixels.hash,after:moved.hash});
+  } finally {
+    await app.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+}

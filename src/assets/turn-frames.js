@@ -1,5 +1,5 @@
-import { hasVisibleFill, paintsInk, resolveScene } from './scene.js';
-import { buildTimeline, prefixAt, vectorPrefix } from './animate.js';
+import { hasVisibleFill, paintsInk, rebaseCut, resolveScene } from './scene.js';
+import { buildTimeline, prefixAt, upperBound, vectorPrefix } from './animate.js';
 import { paintScene, paintStroke, whitePaper } from './paint.js';
 
 // Only paint data crosses the handoff. Never serialize a history event or a
@@ -27,7 +27,7 @@ export function makeTurnFrames(strokes, firstSeq, size) {
     throw new RangeError('仅可回放最近一次交棒。');
   const base = [], steps = [], paths = [];
   const seen = new WeakMap(), artists = new Map(), layers = new Map(), active = new Map();
-  const slots = new Set();
+  const slots = new Set(), detached = new Map();
   let packet = base;
   function geometry(ink) {
     const path = ink.points ?? ink.commands;
@@ -52,18 +52,59 @@ export function makeTurnFrames(strokes, firstSeq, size) {
   function emit({ ink, layer }, draw) {
     layerStyle(layer);
     const slot = ink.seq;
-    if (ink.erase) active.set(slot, null);
     slots.add(slot);
     if (!artists.has(ink.author)) artists.set(ink.author, artists.size);
-    packet.push({ slot, layer:layer.seq, mask:artists.get(ink.author), path:geometry(ink),
-      ...paintData(ink), ...(draw && { draw:true }) });
+    const paint = { path:geometry(ink), ...paintData(ink) };
+    if (ink.erase) {
+      active.set(slot, null);
+      // A later reveal can make a previously detached cut visible in place.
+      // Its earlier references then share this same path and coordinate system.
+      if (detached.has(slot)) {
+        Object.assign(detached.get(slot).change, paint);
+        detached.delete(slot);
+      }
+    }
+    const change = { slot, layer:layer.seq, mask:artists.get(ink.author), ...paint, ...(draw && { draw:true }) };
+    if (ink.cutAfter > slot) change.cutAfter = ink.cutAfter;
+    packet.push(change);
+    return change;
+  }
+  function attachCuts(change, ink, records, hidden) {
+    for (const { seq, matrix, unclipped } of ink.cuts) {
+      if (hidden.has(seq)) continue;
+      const ref = { slot:seq, matrix };
+      if (unclipped) ref.unclipped = true;
+      (change.cuts ??= []).push(ref);
+      if (!active.has(seq)) {
+        // A visible copy can depend on a cut from an entirely hidden layer.
+        // Introduce only the eraser, never the source layer or original ink.
+        const cut = { slot:seq, mask:change.mask, cutOnly:true };
+        packet.push(cut);
+        slots.add(seq);
+        active.set(seq, null);
+        detached.set(seq, { change:cut, ink:records.get(seq).ink, refs:[] });
+      }
+      detached.get(seq)?.refs.push(ref);
+    }
+  }
+  function applies(mask, id, fresh) {
+    if (!mask.after.size) return false;
+    // A fresh eraser follows every active mark. When replay starts or a
+    // layer reappears, avoid scanning all marks for each old eraser.
+    if (fresh) return true;
+    if (mask.oldest === undefined) {
+      mask.oldest = Infinity;
+      for (const after of mask.after.values()) mask.oldest = Math.min(mask.oldest,after);
+    }
+    return mask.oldest < id;
   }
   // Before the turn, only the final resolved records matter. During the
   // turn, defer changes on invisible layers until they actually become visible.
   function update(id, records, hidden, draw = false) {
     const old = active.get(id);
     if (old) {
-      old.count--;
+      old.after.delete(id);
+      old.oldest = undefined;
       active.delete(id);
     }
     const record = records.get(id);
@@ -71,28 +112,31 @@ export function makeTurnFrames(strokes, firstSeq, size) {
     if (!hidden.has(id) && paintsInk(ink)) {
       const meta = state(layer);
       if (layer.visible && layer.opacity) {
-        // A cut only affects earlier paint in its own layer by the same
-        // artist. Keep unused cuts private until an earlier mark moves in.
-        if (!meta.masks.has(ink.author)) meta.masks.set(ink.author, { count:0, cuts:[] });
+        // Moving paint keeps its depth, but only later cuts in the destination
+        // layer apply in place. Defer unused erasers even during a layer reveal.
+        if (!meta.masks.has(ink.author)) meta.masks.set(ink.author, { after:new Map(), cuts:[] });
         const mask = meta.masks.get(ink.author);
-        if (ink.erase && !mask.count) {
+        if (ink.erase && !applies(mask,id,draw)) {
           mask.cuts.push(id);
           return;
         }
         if (!ink.erase) {
-          mask.count++;
+          const after = ink.cutAfter ?? id;
+          mask.after.set(id, after);
+          if (mask.oldest !== undefined) mask.oldest = Math.min(mask.oldest, after);
           active.set(id, mask);
-          while (mask.cuts.at(-1) > id) {
+          while (mask.cuts.at(-1) > after) {
             const cut = mask.cuts.pop();
             if (!hidden.has(cut)) emit(records.get(cut));
           }
         }
-        emit(record, draw);
+        const change = emit(record, draw);
+        if (ink.cuts) attachCuts(change, ink, records, hidden);
         return;
       }
       meta.deferred.add(id);
     }
-    if (old !== undefined) {
+    if (old !== undefined && (!ink.erase || hidden.has(id))) {
       active.delete(id);
       packet.push({ slot:id });
     }
@@ -118,12 +162,20 @@ export function makeTurnFrames(strokes, firstSeq, size) {
         update(id, records, hidden, event.kind === 'vector' || event.kind === 'freehand');
     }
   });
+  for (const { change, ink, refs } of detached.values()) {
+    const local = rebaseCut(ink, refs);
+    Object.assign(change, { path:geometry(local) }, paintData(local));
+  }
   // Preserve relative depth (including restored marks and tied layers)
   // without disclosing the original history indices or gaps between them.
-  const rank = new Map([...slots].sort((a,b) => a-b).map((id,i) => [id,i+1]));
+  const ids = [...slots].sort((a,b) => a-b);
+  const rank = new Map(ids.map((id,i) => [id,i+1]));
   function renumber(change) {
     change.slot = rank.get(change.slot);
     if (change.layer) change.layer = rank.get(change.layer);
+    // An edit itself has no slot. Use the last visible slot at that instant.
+    if (change.cutAfter) change.cutAfter = upperBound(ids,change.cutAfter);
+    if (change.cuts) for (const ref of change.cuts) ref.slot = rank.get(ref.slot);
   }
   base.forEach(renumber);
   for (const step of steps) step.forEach(renumber);
@@ -166,8 +218,9 @@ export function createTurnFrames({ base, steps, paths }, canvas) {
   function style({ slot, order, opacity }) {
     return { seq:slot, order, opacity, visible:opacity > 0 };
   }
-  function mark({ slot, layer, path, mask, draw, ...ink }, packet) {
+  function mark({ slot, layer, path, mask, draw, cuts, ...ink }, packet) {
     const s = { ...ink, author:mask, seq:slot, ...shape(paths[path]) };
+    if (cuts) s.cuts = cuts.map(({slot,...ref}) => ({seq:slot,...ref}));
     if (layer) {
       s.layer = 'l' + layer;
       // A layer's very first visible mark can introduce its style in the

@@ -1,8 +1,9 @@
-import { appendTurn, editState, resolveScene, paintLayers } from './scene.js';
+import { appendTurn, editState, resolveScene, paintLayers, inverseCut } from './scene.js';
 import { mapPoint, bindPalette, bindView, counter, readHistory } from './controls.js';
 import { newPaper, paintStroke, paintScene, savePng } from './paint.js';
 import { bindInspector, makeHitTest } from './inspector.js';
 import { tabDraft } from './drafts.js';
+import { bindPrivateDraft } from './private-draft.js';
 import { announceRevision, guardWindow } from './window-guard.js';
 import { validateHumanStrokes } from '../dsl.mjs';
 import { CANVAS, LIMITS, isOperationId, inRange } from '../protocol.mjs';
@@ -44,7 +45,8 @@ export function hitStroke(strokes, point, tolerance = 0, layer = 'base') {
   const runs = layers.find(l=>l.name===layer && (!l.author || l.author==='human'))?.runs ?? [];
   for (const run of runs.reverse()) {
     let masked = false;
-    for (let m=run.mask; m; m=m.next) if (touches(m.stroke, point)) { masked=true; break; }
+    for (let m=run.mask; m; m=m.next) if (m.stroke.author==='human' && m.stroke.points &&
+      touches(m.stroke, inverseCut(m,point))) { masked=true; break; }
     if (!masked) for (let i=run.strokes.length-1; i>=0; i--) {
       const s = run.strokes[i];
       if (s.author==='human' && s.points && s.opacity!==0 && touches(s,point,tolerance)) return s.seq;
@@ -82,12 +84,16 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     total = samples(strokes);
   }
   function persist() {
-    if (!tools.draft || submitted) return;
+    if (!tools.draft || submitted || tools.vault?.parked()) return;
+    if (tools.vault?.active()) {
+      draftWarning = '';
+      tools.vault.change();
+      return;
+    }
     draftWarning = tools.draft.save(snapshot()) ? '' :
       '本标签页未能保存最新草稿，刷新或离开前请先另存。';
   }
-  function resume() {
-    const draft = tools.draft?.load();
+  function resume(draft = tools.draft?.load(), encrypted = false) {
     if (!draft) return;
     try {
       const groups = [...draft.steps, ...draft.redo.slice().reverse()];
@@ -103,13 +109,22 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       steps = draft.steps;
       redo = draft.redo;
       brushState = draft.brushState;
-      if (isOperationId(draft.opId)) {
+      if (encrypted) {
+        // The previous page may have closed while offline. Bind a fresh
+        // attempt to the current page, after validating all undo groups.
+        origin = undefined;
+        attempted = null;
+        opId = crypto.randomUUID();
+        draftWarning = '';
+      } else if (isOperationId(draft.opId)) {
         opId = draft.opId;
         attempted = draft.attempted;
       }
       rebuild();
+      if (encrypted) return true;
       if (groups.length) return '已恢复本标签页尚未交棒的草稿。';
     } catch {
+      if (encrypted) return false;
       return '上次草稿无法还原，当前仅显示已交棒的画面。';
     }
   }
@@ -290,6 +305,10 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     refresh('正在结画…');
     let message;
     try {
+      if (tools.vault?.active() && !await tools.vault.canSubmit()) {
+        message = '加密保存未完成，请重试或先另存。';
+        return;
+      }
       const body = new URLSearchParams(new FormData(confirmFinish));
       body.set('reply','json');
       const response = await fetch(confirmFinish.action, {method:'POST', body});
@@ -298,6 +317,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
         if (result.status !== 'finished') throw new Error();
         submitted = true;
         tools.draft?.clear();
+        tools.vault?.submitting();
         announceRevision(sheetId, result.revision);
         return location.assign(result.location);
       }
@@ -324,6 +344,10 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     let message;
     refresh('正在提交…');
     try {
+      if (tools.vault?.active() && !await tools.vault.canSubmit()) {
+        message = '加密保存未完成，请重试或先另存。';
+        return;
+      }
       const response = await fetch(`/api/sheets/${sheetId}/human-turn`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
       });
@@ -331,6 +355,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       if (response.ok && data.location) {
         submitted = true;
         tools.draft?.clear();
+        tools.vault?.submitting();
         announceRevision(sheetId, data.revision);
         return location.assign(data.location);
       }
@@ -351,7 +376,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   control('submit').onclick = () => submit('commitTurn');
   control('submit-finish').onclick = () => submit('commitAndFinish');
   window.addEventListener('pagehide',()=>{
-    if (!submitted && (steps.length || redo.length)) persist();
+    if (!submitted && !tools.vault?.active() && (steps.length || redo.length)) persist();
   });
   repaint(resume());
   function onStale() {
@@ -362,7 +387,13 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     if (steps.length || redo.length) persist();
     refresh('这份旧稿仅在本页试画。');
   }
-  return { locked, restore, apply, scene, brushState, hasChanges: () => strokes.length > 0, snapshot, onStale };
+  function recover(data) {
+    if (locked() || !resume(data,true)) return false;
+    confirmFinish.hidden = true;
+    repaint('已恢复加密草稿。可继续绘画。');
+    return true;
+  }
+  return { locked, restore, apply, scene, brushState, hasChanges: () => strokes.length > 0, snapshot, onStale, recover };
 }
 
 function setup(canvas) {
@@ -398,10 +429,30 @@ function setup(canvas) {
   tools.guard = guardWindow({sheetId:canvas.dataset.sheetId, revision:canvas.dataset.revision,
     author:'human', snapshot:draw.snapshot, onStale:draw.onStale});
   const view = bindView(canvas, { drawing:true, locked:draw.locked,
-    selecting:()=>inspector?.selecting(), hit:p=>inspector?.hit(p) });
+    selecting:()=>inspector?.selecting(), hit:p=>inspector?.hit(p), moved:()=>tools.vault?.change() });
   inspector = bindInspector({ author:'human', surface:canvas, view, scene:draw.scene, apply:draw.apply,
     active:()=>!draw.locked(), status:message=>byId('draw-status').textContent=message });
   inspector.resume(draw.brushState);
+  tools.vault = bindPrivateDraft({
+    sheet:canvas.dataset.sheetId, role:'human', revision:canvas.dataset.revision, session:tools.draft,
+    locked:draw.locked, hasWork:()=>draw.hasChanges() || !!draw.snapshot().redo.length,
+    snapshot() {
+      const {steps,redo,brushState} = draw.snapshot();
+      return {steps,redo,brushState,viewport:view.position(),mode:tools.mode,
+        diameter:diameter.value,grid:byId('grid').value};
+    },
+    resume(data) {
+      if (!draw.recover(data)) return false;
+      if (data.diameter) diameter.value = byId('diameter').textContent = data.diameter;
+      inspector.resume(data.brushState);
+      const grid = byId('grid');
+      grid.value = data.grid ?? 'off';
+      grid.onchange();
+      view.restore(data.viewport);
+      ([...modes].find(b=>b.dataset.mode===data.mode) ?? modes[0]).click();
+      return true;
+    },
+  });
   list.onchange = () => { if (list.value) draw.restore(+list.value); };
   diameter.oninput = () => { byId('diameter').textContent = diameter.value; };
   for (const button of modes) button.onclick = () => {

@@ -58,7 +58,7 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 
-function saveDraftFile(file) {
+export function saveDraftFile(file) {
   download(new Blob([JSON.stringify(file)], {type:'application/json'}), file.author + '-v' + file.revision + '.json');
 }
 

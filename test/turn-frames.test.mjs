@@ -116,6 +116,8 @@ test('长笔、批量重着色和整层显隐复用路径，空层橡皮只在�
   const before = human([],pen,layer('山'),...Array(150).fill(long),layer('湖'),{...cut,layer:'湖'});
   const changes = Array.from({length:500},(_,i) => layer('山','visible',Boolean(i%2)));
   const history = human(before,...changes,edit(3,{color:'#123456'}),edit(1,{layer:'湖'}),{kind:'restore',target:154});
+  // Persisted edits from before moving cuts use the destination's old masks.
+  delete history.at(-2).followCuts;
   const data = project(history,before.length+1);
   assert.equal(data.steps.length,503);
   assert.equal(data.steps[0].length,1);

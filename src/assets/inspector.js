@@ -1,4 +1,4 @@
-import { resolveScene, paintLayers } from './scene.js';
+import { resolveScene, paintLayers, inverseCut } from './scene.js';
 import { isName } from '../protocol.mjs';
 
 // All coordinates shown in the inspector are relative to the current paper.
@@ -120,7 +120,8 @@ export function makeHitTest(layers, ctx) {
     ctx.lineWidth = s.width + tolerance * 2;
     return ctx.isPointInStroke(b.path, x, y);
   }
-  return ([x,y], author, layer, tolerance = 0) => {
+  return (point, author, layer, tolerance = 0) => {
+    const [x,y] = point;
     // Prefer actual ink over a nearby, thin foreground contour.
     for (const slack of tolerance ? [0,tolerance] : [0]) {
       for (const run of runs) {
@@ -131,7 +132,10 @@ export function makeHitTest(layers, ctx) {
           if (masked === undefined) {
             masked = false;
             for (let e = run.mask; e; e = e.next) {
-              if (contains(e.stroke,x,y,0)) { masked = true; break; }
+              // Test the original eraser and its paper clip in their own
+              // coordinates. Selection tolerance must not fill in a cut.
+              const [u,v] = inverseCut(e,point);
+              if (contains(e.stroke,u,v,0)) { masked = true; break; }
             }
           }
           if (masked) break;
@@ -827,7 +831,8 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     catch { return {layer}; }
   }
   function resume(state) {
-    if (state?.layer && ownLayer(state.layer)) chooseLayer(state.layer);
+    if (state && (picking || selected.size)) selectMode(false);
+    if (state?.layer === 'base' || (state?.layer && ownLayer(state.layer))) chooseLayer(state.layer);
     if (!state?.pen) return;
     try {
       if (human) loadPen(brush,state.pen);

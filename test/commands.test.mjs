@@ -132,7 +132,7 @@ test('双方的结构化编辑共享校验、丢弃客户端附属数据，替�
 test('手册所有片段和完整晚霞可在 1000×700 直接试画，指令、场景与 SVG 一致', () => {
   const manual = readFileSync(new URL('../docs/commands.md',import.meta.url),'utf8');
   const fragments = [...manual.matchAll(/```text\r?\n([\s\S]*?)```/g)].map(m => m[1]);
-  assert.equal(fragments.length,6);
+  assert.equal(fragments.length,7);
   const example = readFileSync(new URL('../docs/sunset.txt',import.meta.url),'utf8');
   const boat = readFileSync(new URL('../docs/look.txt',import.meta.url),'utf8');
   for (const source of [...fragments, example, boat]) {

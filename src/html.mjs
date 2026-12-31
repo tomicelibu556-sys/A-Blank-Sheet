@@ -11,7 +11,7 @@ const hidden = fields => Object.entries(fields).map(([k, v]) =>
 const option = (value, label, selected) =>
   `<option value="${esc(value)}"${selected === value ? ' selected' : ''}>${esc(label)}</option>`;
 
-const css = ['inspector','workbench','turn-tools','turn-player','window-guard']
+const css = ['inspector','workbench','turn-tools','turn-player','window-guard','private-draft']
   .map(name=>readFileSync(new URL('./assets/'+name+'.css',import.meta.url),'utf8')).join('\n');
 const basic = `
 *{box-sizing:border-box}body{margin:0;background:#f6f5f1;color:#1b1f24;font:15px/1.6 system-ui,sans-serif}
@@ -242,13 +242,17 @@ function reference(strokes) {
   }).join('');
 }
 
-export function renderTurn({ sheet, csrf, op_id, dsl = '', guide = 'off', zoom = 1, viewport = '', slot,
+function saveButton(studioId) {
+  return `<button type="button" hidden id="private-draft" data-studio="${esc(studioId)}">私密草稿</button>`;
+}
+
+export function renderTurn({ sheet, studioId, csrf, op_id, dsl = '', guide = 'off', zoom = 1, viewport = '', slot,
   color = DEFAULT_STYLES.xiaolong.color, width = 3, opacity = 1, draft_id = '', preview = false, error, strokes = [], pending = [], integrity }) {
   const url = base(sheet);
   const view = (name, value, label, current) =>
     `<button type="submit" formaction="${url}/view" name="set_${name}" value="${value}" aria-pressed="${value === current}"${value === current ? ' class="primary"' : ''}>${label}</button>`;
   const used = dsl.trim() ? dsl.trim().split(/\n\s*\n/).length : 0;
-  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand?rev=${sheet.revision}">扩展画纸</a><a id="turn-finish" href="${url}/finish?rev=${sheet.revision}">结画</a>`) +
+  return page(sheet.title, heading(sheet, `${saveButton(studioId)}${journalLink(sheet)}<a id="expand" href="${url}/expand?rev=${sheet.revision}">扩展画纸</a><a id="turn-finish" href="${url}/finish?rev=${sheet.revision}">结画</a>`) +
     `<form method="post" action="${url}/preview" id="turn-editor" autocomplete="off" novalidate>${hidden({ csrf, op_id, expected_revision: sheet.revision, draft_id, guide, zoom, viewport })}
 ${slot ? hidden({clientPreview:slot}) : ''}
 <div class="tools static-only">网格 ${GUIDES.map(g => view('guide', g, g === 'off' ? '关' : g, guide)).join('')}　缩放 ${ZOOMS.map(z => view('zoom', z, z + '×', zoom)).join('')}</div>
@@ -323,6 +327,12 @@ function journalLink(sheet, author = sheet.current_turn) {
 
 const displayDate = value => new Date(value).toLocaleString('zh-CN', { hour12: false });
 
+export function renderDrafts({sheet, author, studioId}) {
+  return page('本机草稿', `<section class="journal" id="draft-archive" data-paper="${esc(sheet.id)}" data-role="${author}" data-version="${sheet.revision}">
+<h1>${esc(sheet.title)}</h1><p>${who(author)}的本机草稿 · 这里只能另存或移除。想接着画，请回画室解锁同一版草稿。</p>
+<div class="tools">${saveButton(studioId)}<a href="${base(sheet)}/notes?author=${author}">返回便签</a></div></section>`, 'private-draft');
+}
+
 export function renderNotes({ sheet, author, note_id, notes, token }) {
   const url = base(sheet) + '/notes';
   const edit = (key, version, text='') => `<form action="${url}" method="post">
@@ -332,7 +342,7 @@ ${esc(text)}</textarea><div class="tools"><button class="primary">${version ? '�
   const roles = ['human','xiaolong'].map(a => `<a class="button${author===a?' primary':''}" href="${url}?author=${a}">${who(a)}</a>`).join('');
   return page('画作便签', `<div class="journal"><h1>${esc(sheet.title)}</h1>
 <small>画作便签　·　创作于 ${displayDate(sheet.created_at)}</small>
-<div class="tools">我以谁的身份留言　${roles}</div>
+<div class="tools">我以谁的身份留言　${roles}<a href="${base(sheet)}/drafts?author=${author}">管理本机草稿</a></div>
 <p class="muted">两人共享便签。可以切换署名，各自编辑。便签与交棒、画面和导出相互独立。</p>
 ${edit(note_id, 0)}
 ${notes.map(n=>`<article><div class="bar"><strong>${who(n.author)}</strong><small>${displayDate(n.created_at)}${n.version>1?'　修改于 '+displayDate(n.updated_at):''}</small></div>
@@ -369,9 +379,9 @@ function observation() {
 <button type="button" id="jump-go">前往</button><small id="jump-message"></small></div></details>`;
 }
 
-export function renderDraw({ sheet, csrf, op_id, finish = {}, strokes = [] }) {
+export function renderDraw({ sheet, studioId, csrf, op_id, finish = {}, strokes = [] }) {
   const url = base(sheet);
-  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand?rev=${sheet.revision}">扩展画纸</a><a id="draw-finish" href="${url}/finish?rev=${sheet.revision}" aria-controls="draw-finish-confirm">仅结画</a>`) +
+  return page(sheet.title, heading(sheet, `${saveButton(studioId)}${journalLink(sheet)}<a id="expand" href="${url}/expand?rev=${sheet.revision}">扩展画纸</a><a id="draw-finish" href="${url}/finish?rev=${sheet.revision}" aria-controls="draw-finish-confirm">仅结画</a>`) +
     `<form id="draw-finish-confirm" hidden method="post" action="${url}/finish">
 ${hidden({ csrf: finish.csrf, op_id: finish.op_id, expected_revision: sheet.revision, author: 'human' })}
 <p role="alert" class="warn">仅结画会丢弃本轮全部未提交笔迹。结画后不能再添笔。</p>

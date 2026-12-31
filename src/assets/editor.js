@@ -1,8 +1,10 @@
 import { parseTurnDsl, formatAction, formatStyle } from '../dsl.mjs';
+import { isDraftId, isOperationId, LIMITS } from '../protocol.mjs';
 import { appendTurn, resolveScene } from './scene.js';
 import { paintScene, newPaper } from './paint.js';
 import { bindInspector } from './inspector.js';
 import { tabDraft } from './drafts.js';
+import { bindPrivateDraft } from './private-draft.js';
 import { guardWindow, saveText } from './window-guard.js';
 
 const $ = id => document.getElementById(id);
@@ -197,6 +199,47 @@ function fastPaste(field, budget, warn) {
   });
 }
 
+// Keep the unlocked key in this document. A normal same-origin form POST
+// performs the same server validation as the no-script preview. Its transient
+// result contains only a receipt, never the password, pending batch or key.
+function postInPlace(form, body) {
+  return new Promise((resolve,reject)=>{
+    const frame = document.createElement('iframe'), post = document.createElement('form');
+    frame.name = crypto.randomUUID();
+    frame.hidden = post.hidden = true;
+    post.target = frame.name;
+    // Buttons named "action" shadow HTMLFormElement.action after a check.
+    const url = form.getAttribute('action');
+    post.action = body.inlineCheck ? url : url.replace(/preview$/,'retire-preview');
+    post.method = 'post';
+    post.autocomplete = 'off';
+    for (const field of ['csrf','expected_revision','op_id']) body[field] = form.elements[field].value;
+    for (const [name,value] of Object.entries(body)) {
+      const field = document.createElement('input');
+      field.type = 'hidden';
+      field.name = name;
+      field.value = value;
+      post.append(field);
+    }
+    const timer = setTimeout(()=>finish(),30000);
+    function finish(key) {
+      clearTimeout(timer);
+      frame.remove();
+      post.remove();
+      if (body.inlineCheck ? key === 'stale' || /^[a-f0-9]{32}$/.test(key) : key === 'retired') resolve(key);
+      else reject(new Error('试画核对失败。'));
+    }
+    document.body.append(frame,post);
+    frame.onload = () => {
+      try {
+        const doc = frame.contentDocument;
+        if (doc?.URL !== 'about:blank') finish(doc?.querySelector('meta[name=checked]')?.content);
+      } catch { finish(); }
+    };
+    try { post.submit(); } catch { finish(); }
+  });
+}
+
 export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) {
   const image = $('sheet-image'), viewBox = image.closest('.viewport');
   const size = { width:+viewBox.dataset.w, height:+viewBox.dataset.h };
@@ -208,24 +251,40 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     opacity:+form.elements.opacity.value });
   const original = { text:area.defaultValue, style:style() };
   const old = draft.load(), removed = [];
+  // A browser Back can restore the page that *sent* the check, before it
+  // learned the resulting URL. Remember our own outgoing slot in that page,
+  // plus the checked pages encountered in this tab for this exact revision.
+  const checks = new Set();
+  function rememberChecks(data) {
+    if (Array.isArray(data?.checks)) for (const key of data.checks) {
+      if (isDraftId(key) || isOperationId(key)) checks.add(key);
+    }
+    const key = form.elements.draft_id.value;
+    if (isDraftId(key)) checks.add(key);
+    while (checks.size > LIMITS.MAX_DRAFTS*2) checks.delete(checks.values().next().value);
+  }
+  rememberChecks(old);
+  if (history.state?.slots) rememberChecks({checks:history.state.slots});
   let lastGood, scene = previous, inspector, timer, batchTimer, valid, fault, dirty = false;
+  let vault, restoring = false, checking = false, inlineSlot;
   const verified = () => area.value === original.text &&
     JSON.stringify(style()) === JSON.stringify(original.style);
   const input = () => ({text:area.value,style:style()});
   const restored = old && typeof old.text === 'string' &&
     (!original.text || old.text!==original.text || JSON.stringify(old.style)!==JSON.stringify(original.style));
-  if (restored) {
-    area.value = old.text;
-    form.elements.width.value = old.style.width;
-    form.elements.opacity.value = old.style.opacity;
-    $('alpha').textContent = Math.round(old.style.opacity*100)+'%';
-    const radio = [...form.elements.color].find(r=>r.value===old.style.color) ?? $('custom-radio');
-    radio.value = old.style.color;
+  function setInput(data) {
+    area.value = data.text;
+    form.elements.width.value = data.style.width;
+    form.elements.opacity.value = data.style.opacity;
+    $('alpha').textContent = Math.round(data.style.opacity*100)+'%';
+    const radio = [...form.elements.color].find(r=>r.value===data.style.color) ?? $('custom-radio');
+    radio.value = data.style.color;
     radio.checked = true;
-    $('custom-color').value = $('picker').value = old.style.color;
-    form.querySelector('.palette i').style.background = old.style.color;
-    if (old.viewport) form.elements.viewport.value = old.viewport;
+    $('custom-color').value = $('picker').value = data.style.color;
+    form.querySelector('.palette i').style.background = data.style.color;
+    if (data.viewport) form.elements.viewport.value = data.viewport;
   }
+  if (restored) setInput(old);
   batch.value = old?.batch ?? '';
   $('batch').hidden = !batch.value;
   const saved = $('draft-state');
@@ -241,14 +300,18 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
       receipt:receipt && verified() && !batch.value.trim() ? receipt : undefined};
   }
   function persist() {
-    if (acknowledged) return;
+    if (acknowledged || vault?.parked()) return;
     dirty = false;
+    if (restoring || vault?.active()) {
+      saved.textContent = '本机加密草稿';
+      return;
+    }
     if (!area.value && !batch.value && !original.text) {
       draft.clear();
       saved.textContent = '';
       return;
     }
-    const ok = draft.save(snapshot());
+    const ok = draft.save({...snapshot(),checks:[...checks]});
     savedLocally = ok;
     saved.classList.toggle('warn',!ok);
     const ratio = (area.value.length+batch.value.length)/Number(area.dataset.budget);
@@ -266,7 +329,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   const code = codeView(area, no => inspector?.select(previous.length+no));
   fastPaste(area, +area.dataset.budget, msg=>status(msg,true));
   fastPaste(batch, +area.dataset.budget, msg=>{ $('batch-note').textContent = msg; });
-  const view = bindView(image,{selecting:()=>inspector?.selecting(),hit:p=>inspector?.hit(p)});
+  const view = bindView(image,{selecting:()=>inspector?.selecting(),hit:p=>inspector?.hit(p),moved:()=>vault?.change()});
   bindPalette(image);
   const live = newPaper(size);
   live.hidden = true;
@@ -290,7 +353,8 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     lastGood = data;
     // A static /view round-trip can contain commands with no verified SVG.
     // Only use the server image when it actually represents this draft.
-    live.hidden = verified() && data.text===original.text &&
+    live.hidden = !restoring && verified() && data.text===original.text &&
+      (!original.text.trim() || !!form.elements.draft_id.value) &&
       (!original.text.trim() || !!$('draft-notice')) && !(image.complete && !image.naturalWidth);
     if (!live.hidden) paintScene(ctx,scene,size);
     inspector?.refresh();
@@ -300,9 +364,9 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     counter(used);
     $('remove-last').disabled = !used;
     $('redo-last').disabled = !removed.length;
-    const changed = !verified() || !!batch.value.trim();
-    for (const b of form.querySelectorAll('button[name=action]')) b.disabled = guard.stale() || changed || !valid;
-    form.querySelector('button[formaction$="/preview"]').disabled = guard.stale();
+    const changed = !verified() || !!batch.value.trim() || !form.elements.draft_id.value;
+    for (const b of form.querySelectorAll('button[name=action]')) b.disabled = guard.stale() || changed || !valid || checking;
+    form.querySelector('button[formaction$="/preview"]').disabled = guard.stale() || checking;
     if ($('draft-notice')) $('draft-notice').textContent = guard.stale() ? '旧稿仅在本页试画，请另存指令再离开。' : changed ?
       (batch.value.trim() ? '还有未加入的指令。合入后请重新试画。' : '内容有变化，请点「私密试画」重新核对。') : '已核对这份私密试画。确认交棒后，对方才会看到。';
   }
@@ -326,6 +390,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     return valid;
   }
   function schedule() {
+    vault?.change();
     receipt = undefined;
     dirty = true;
     clearTimeout(timer);
@@ -334,6 +399,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     timer = setTimeout(()=>preview(),area.value.length>150000 ? 420 : 210);
   }
   function replace(raw, checked) {
+    vault?.change();
     receipt = undefined;
     code.show();
     area.value = raw;
@@ -404,6 +470,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     batch.focus();
   };
   batch.oninput = () => {
+    vault?.change();
     receipt = undefined;
     $('batch-note').textContent = '';
     refresh();
@@ -449,7 +516,44 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     paintScene(ctx,scene,size);
     status('已用本页内容还原画面。请重新私密试画。',true);
   });
-  let recheck = false;
+  async function checkUnlocked() {
+    if (checking) return;
+    checking = true;
+    refresh();
+    try {
+      await vault.flush(); // A failed local write doesn't navigate away or invalidate the check.
+      if (guard.stale() || !preview()) return;
+      const data = input();
+      status('正在核对私密试画…');
+      const result = await postInPlace(form,{ ...data.style, dsl:data.text,
+        inlineCheck:'1', clientPreview:inlineSlot ??= crypto.randomUUID() });
+      if (result === 'stale' || guard.stale()) return guard.conflict();
+      form.elements.draft_id.value = result;
+      Object.assign(original,data);
+      let notice = $('draft-notice');
+      if (!notice) {
+        notice = document.createElement('p');
+        notice.id = 'draft-notice';
+        notice.className = 'notice';
+        form.querySelector('.desk').prepend(notice);
+        const anchor = form.querySelector('button[formaction$="/preview"]');
+        for (const [value,text] of [['commitTurn','确认交棒'],['commitAndFinish','提交并结画']]) {
+          const button = document.createElement('button');
+          button.name = 'action';
+          button.value = value;
+          button.formAction = '/s/'+id+'/turn';
+          button.textContent = text;
+          anchor.parentElement.insertBefore(button,anchor.parentElement.querySelector('small'));
+        }
+      }
+      image.src = '/s/'+id+'/d/'+result+'.svg';
+      preview();
+    } catch {
+      form.elements.draft_id.value = '';
+      status('试画核对失败。草稿仍在本机，请重试。若画室已重启，请保存并重新进入。',true);
+    } finally { checking = false; refresh(); }
+  }
+  let recheck = false, continuing = false;
   form.addEventListener('submit',e=>{
     if (guard.stale()) return e.preventDefault();
     const confirm = e.submitter?.name==='action';
@@ -461,13 +565,26 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     } else if (!preview()) {
       e.preventDefault();
       code.goLine(fault.line);
+    } else if (recheck && vault.active()) {
+      e.preventDefault();
+      checkUnlocked();
     } else if (recheck && batch.value && !savedLocally) {
       e.preventDefault();
       status('追加框还没能暂存。请先合入本轮，或另存指令并清空追加框，再私密试画。',true);
-    } else if (confirm && (!verified() || batch.value.trim())) {
+    } else if (confirm && (checking || !form.elements.draft_id.value || !verified() || batch.value.trim())) {
       e.preventDefault();
       status('请合入未完成的指令，再次私密试画后确认。',true);
+    } else if (confirm && !continuing && vault.pending()) {
+      e.preventDefault();
+      vault.canSubmit().then(ok=>{
+        if (!ok) return status('已留在本页。请重试加密保存或先另存。',true);
+        if (e.submitter.disabled) return;
+        continuing = true;
+        try { form.requestSubmit(e.submitter); }
+        finally { continuing = false; }
+      });
     } else if (confirm) {
+      vault.submitting();
       receipt = crypto.randomUUID();
       persist();
     }
@@ -476,16 +593,24 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   // being available after a long drawing session. Handoff always does.
   form.addEventListener('formdata', e=>{
     if (recheck) {
+      const parent = form.elements.draft_id.value;
+      if (isDraftId(parent)) e.formData.set('clientParent',parent);
       e.formData.set('draft_id','');
       // Only a preview redirect continues a chain of revisions. Opening a
       // copied /d/ URL directly creates an independent editor for rechecks.
       if (!e.formData.has('clientPreview') || !performance.getEntriesByType('navigation')[0]?.redirectCount)
         e.formData.set('clientPreview',crypto.randomUUID());
+      checks.add(e.formData.get('clientPreview'));
+      // Slot IDs only identify outgoing checks and cannot open a preview.
+      // Back without a live page or tab storage can still retire those URLs.
+      try { history.replaceState({slots:[...checks].filter(isOperationId).slice(-LIMITS.MAX_DRAFTS)},''); }
+      catch { /* tab storage and the server still know the ordinary chain */ }
     }
     else if (receipt) e.formData.set('clientReceipt',receipt);
   });
   window.addEventListener('pagehide',()=>{ if (dirty || area.value || batch.value) persist(); });
   window.addEventListener('pageshow',e=>{
+    if (e.persisted) rememberChecks(draft.load());
     if (e.persisted && receipt && !draft.load()) {
       acknowledged = true;
       guard.conflict();
@@ -501,4 +626,59 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   preview();
   if (old?.brush) inspector.resume(old.brush);
   if (restored && valid) status('已恢复本页签的私密草稿。可继续追加或修改。');
+  vault = bindPrivateDraft({
+    sheet:id, role:'xiaolong', revision, session:draft, locked:()=>checking,
+    hasWork:()=>!!(area.value || batch.value || removed.length),
+    retire() {
+      if (checks.size) return postInPlace(form,{checks:[...checks].join(',')});
+    },
+    snapshot() {
+      const {receipt:unused,...data} = snapshot();
+      return {...data,removed,grid:$('grid').value,cursor:cursor()};
+    },
+    resume(data) {
+      if (typeof data?.text !== 'string' || typeof data.batch !== 'string' || !data.style) return false;
+      const current = evaluate(data);
+      const prior = !current.ok && data.previous ? evaluate(data.previous) : null;
+      restoring = true;
+      try {
+        clearTimeout(batchTimer);
+        removed.length = 0;
+        for (const entry of data.removed ?? []) removed.push(entry);
+        code.show();
+        receipt = undefined;
+        form.elements.draft_id.value = '';
+        setInput(data);
+        batch.value = data.batch;
+        $('batch').hidden = !data.batch;
+        $('batch-note').textContent = '';
+        $('grid').value = data.grid ?? 'off';
+        $('grid').onchange();
+        view.restore(data.viewport);
+        if (!current.ok) {
+          if (prior?.ok) paint(data.previous,prior);
+          else paint({text:'',style:style()},{all:previous});
+        }
+        preview(current);
+        inspector.resume(data.brush);
+        if (data.cursor) {
+          const [start,end,top,left] = data.cursor;
+          area.setSelectionRange(start,end);
+          area.scrollTop = top;
+          area.scrollLeft = left;
+          code.update(fault?.line);
+        }
+        savedCursor = cursor().join();
+        if (valid) status('已恢复加密草稿。交棒前请重新私密试画。');
+        return true;
+      } finally { restoring = false; }
+    },
+  });
+  function cursor() { return [area.selectionStart,area.selectionEnd,area.scrollTop,area.scrollLeft]; }
+  let savedCursor = cursor().join();
+  for (const type of ['scroll','selectionchange','select','keyup','click']) area.addEventListener(type,()=>{
+    const current = cursor().join();
+    if (savedCursor !== current) vault.change();
+    savedCursor = current;
+  });
 }

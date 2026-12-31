@@ -53,7 +53,7 @@ function vectorDistances(stroke) {
   return distances;
 }
 
-function upperBound(keys, value) {
+export function upperBound(keys, value) {
   let lo = 0, hi = keys.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
