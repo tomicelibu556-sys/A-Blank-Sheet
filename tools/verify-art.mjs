@@ -244,6 +244,17 @@ await verify(async()=>{
     'PEN #'+(0x1077bd+i*55824).toString(16)+' 2.5 0.77\nM 50,'+(50+i*4)+
     Array.from({length:48},(_,j)=>'\nQ '+(60+j*16)+','+(52+i*4)+' '+(66+j*16)+','+(50+i*4)).join(''));
   const start = performance.now();
+  const full = curves.join('\n\n');
+  await page.fill(dsl,full);
+  await waitInk(128);
+  const pasteMs = Math.round(performance.now()-start);
+  assert.equal(await get(),full);
+  await page.press(dsl,'Control+z');
+  assert.equal(await get(),'');
+  await page.press(dsl,'Control+y');
+  assert.equal(await get(),full);
+  await page.press(dsl,'Control+z');
+  record('长指令单次输入到自动预览，撤销与重做完整',{lines:full.split('\n').length,chars:full.length,pasteMs});
   await append(curves.slice(0,65).join('\n\n'));
   await append(curves.slice(65).join('\n\n'));
   const mask = Array.from({length:15},(_,i)=>

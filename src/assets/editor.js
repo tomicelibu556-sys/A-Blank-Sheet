@@ -157,6 +157,45 @@ function codeView(area, onSelect) {
   return { read, update, go, goLine, focus, show:()=>{if(box.hidden) toggle();} };
 }
 
+// Edge can spend seconds inserting thousands of newlines one at a time.
+// Use the textarea's range operation for a large plain-text paste. Keep one
+// reversible bulk replacement in memory because setRangeText bypasses the
+// browser's native undo stack. Normal typing and IME input stay native.
+function fastPaste(field, budget, warn) {
+  let replacement;
+  const read = () => ({ text:field.value, start:field.selectionStart, end:field.selectionEnd });
+  const changed = () => field.dispatchEvent(new Event('input',{bubbles:true}));
+  function insert(e,text) {
+    if (!e.cancelable || e.defaultPrevented || e.isComposing || !text || text.length<8192) return;
+    e.preventDefault();
+    const before = read();
+    const raw = text.replace(/\r\n?/g,'\n');
+    if (before.text.length - (before.end-before.start) + raw.length > budget)
+      return warn('粘贴后会超过整轮文字容量，已保留原文。请分批整理后再试。');
+    field.setRangeText(raw,before.start,before.end,'end');
+    replacement = { before,after:read(),undone:false };
+    changed();
+  }
+  field.addEventListener('paste',e=>insert(e,e.clipboardData?.getData('text/plain')));
+  field.addEventListener('beforeinput',e=>{
+    if (['insertText','insertFromPaste'].includes(e.inputType)) insert(e,e.data);
+  });
+  field.addEventListener('keydown',e=>{
+    if (!replacement || !(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
+    const key = e.key.toLowerCase();
+    if (!['z','y'].includes(key)) return;
+    const redo = key==='y' || e.shiftKey;
+    const {before,after,undone} = replacement;
+    if (undone!==redo || field.value!==(redo?before:after).text) return;
+    e.preventDefault();
+    const state = redo?after:before;
+    field.value = state.text;
+    field.setSelectionRange(state.start,state.end);
+    replacement.undone = !redo;
+    changed();
+  });
+}
+
 export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) {
   const image = $('sheet-image'), viewBox = image.closest('.viewport');
   const size = { width:+viewBox.dataset.w, height:+viewBox.dataset.h };
@@ -189,15 +228,19 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   $('batch').hidden = !batch.value;
   const saved = $('draft-state');
   function persist() {
-    const keepPrevious = dirty || !valid;
+    // Pagehide can follow visibilitychange before debounce fires. Compare the
+    // actual draft, so a second save cannot discard the last valid preview.
+    const data = input();
+    const keepPrevious = lastGood && (lastGood.text !== data.text ||
+      JSON.stringify(lastGood.style) !== JSON.stringify(data.style));
     dirty = false;
     if (!area.value && !batch.value && !original.text) {
       draft.clear();
       saved.textContent = '';
       return;
     }
-    const ok = draft.save({...input(), batch:batch.value, viewport:form.elements.viewport.value,
-      previous:keepPrevious ? lastGood : undefined});
+    const ok = draft.save({...data, batch:batch.value, viewport:form.elements.viewport.value,
+      brush:inspector?.snapshot(), previous:keepPrevious ? lastGood : undefined});
     saved.classList.toggle('warn',!ok);
     const ratio = (area.value.length+batch.value.length)/Number(area.dataset.budget);
     const capacity = ratio > .75 ? ' · 指令容量已用 ' + Math.ceil(100*ratio) + '%' : '';
@@ -210,6 +253,8 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     out.textContent = message;
   }
   const code = codeView(area, no => inspector?.select(previous.length+no));
+  fastPaste(area, +area.dataset.budget, msg=>status(msg,true));
+  fastPaste(batch, +area.dataset.budget, msg=>{ $('batch-note').textContent = msg; });
   const view = bindView(image,{selecting:()=>inspector?.selecting(),hit:p=>inspector?.hit(p)});
   bindPalette(image);
   const live = newPaper(size);
@@ -413,7 +458,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   // A fresh manual preview does not rely on the previous cache entry still
   // being available after a long drawing session. Handoff always does.
   form.addEventListener('formdata', e=>{ if(recheck) e.formData.set('draft_id',''); });
-  window.addEventListener('pagehide',()=>{ if (dirty) persist(); });
+  window.addEventListener('pagehide',()=>{ if (dirty || area.value || batch.value) persist(); });
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden && dirty) persist();
   });
@@ -422,5 +467,6 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     if (result.ok) paint(old.previous,result);
   }
   preview();
+  if (old?.brush) inspector.resume(old.brush);
   if (restored && valid) status('已恢复本页签的私密草稿。可继续追加或修改。');
 }

@@ -289,6 +289,19 @@ function appearance(id, size, fit, changed) {
   return { read, load, direction: () => direction.value };
 }
 
+function loadPen(brush, p) {
+  brush.load(p,p.direction);
+  const color = byId('custom-radio');
+  color.checked = true;
+  color.value = p.color;
+  color.dispatchEvent(new Event('change',{bubbles:true}));
+  for (const key of ['width','opacity']) {
+    const field = document.querySelector(`[name=${key}]`);
+    field.value = p[key];
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+}
+
 // Persist only explicit, named brush settings. No paths, layer names, text or
 // sheet identifiers are included, and each player gets a separate list.
 function bindPresets(author, size, brush, style, notify) {
@@ -326,16 +339,7 @@ function bindPresets(author, size, brush, style, notify) {
       if (p.fill) p.fill.coords = p.fill.coords.map((n,i)=>p.fill.type === 'radial' && i === 2 ?
         Math.min(8192,n * Math.min(size.width/p.widthAtSave,size.height/p.heightAtSave)) :
         n * (i % 2 ? size.height / p.heightAtSave : size.width / p.widthAtSave));
-      brush.load(p,p.direction);
-      const color = byId('custom-radio');
-      color.checked = true;
-      color.value = p.color;
-      color.dispatchEvent(new Event('change',{bubbles:true}));
-      for (const key of ['width','opacity']) {
-        const field = document.querySelector(`[name=${key}]`);
-        field.value = p[key];
-        field.dispatchEvent(new Event('input',{bubbles:true}));
-      }
+      loadPen(brush,p);
       title.value = p.name;
     } catch { notify('画笔已失效，请另存新画笔。'); }
   };
@@ -812,7 +816,22 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
   }
   for (const event of ['pointerup','pointercancel','lostpointercapture']) viewport.addEventListener(event,release);
   window.addEventListener('blur',release);
+  // This snapshot belongs to the private draft only. An unfinished setting
+  // must never prevent saving the actual drawing.
+  function snapshot() {
+    try { return {layer, pen:{...fullPen(),direction:brush.direction()}}; }
+    catch { return {layer}; }
+  }
+  function resume(state) {
+    if (state?.layer && ownLayer(state.layer)) chooseLayer(state.layer);
+    if (!state?.pen) return;
+    try {
+      if (human) loadPen(brush,state.pen);
+      else brush.load(state.pen,state.pen.direction);
+    }
+    catch { notify('草稿已恢复，请重新选画笔。'); }
+  }
   selectMode(false);
   refresh();
-  return { style, fitFill, refresh, select, selecting:()=>picking, hit };
+  return { style, fitFill, refresh, select, selecting:()=>picking, hit, snapshot, resume };
 }

@@ -62,8 +62,13 @@ async function gesture(points,clickOnly=false) {
   await page.mouse.up();
 }
 const pick = (x,y) => gesture([[x,y]],true);
-const pixel = (x,y) => page.locator('#draw-canvas').evaluate((canvas,[x,y])=>
-  [...canvas.getContext('2d').getImageData(x,y,1,1).data].slice(0,3),[x,y]);
+const pixel = (x,y) => page.locator('#draw-canvas').evaluate((canvas,[x,y])=>{
+  const copy = document.createElement('canvas');
+  copy.width = copy.height = 1;
+  const ctx = copy.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(canvas,x,y,1,1,0,0,1,1);
+  return [...ctx.getImageData(0,0,1,1).data].slice(0,3);
+},[x,y]);
 const digest = (selector='#draw-canvas') => page.locator(selector).evaluate(async canvas=>{
   // Repeated readbacks from the drawing surface itself can change Edge's
   // renderer from accelerated to software between two otherwise equal frames.
@@ -116,6 +121,13 @@ try {
   }));
   const moon = await pixel(690,200);
   assert.notDeepEqual(moon,sky);
+  await page.reload();
+  await page.waitForSelector('#select-stroke');
+  assert.deepEqual(await pixel(690,200),moon);
+  assert.match(await page.textContent('#layers-panel-button'),/月光/);
+  assert.equal(await page.inputValue('#brush-fill'),'radial');
+  assert.equal(+await page.inputValue('#brush-blur'),1.2);
+  check('恢复草稿时继续使用原图层和径向柔边画笔',true);
   await show('layers');
   await click('#layer-visible');
   assert.deepEqual(await pixel(690,200),sky);
@@ -268,6 +280,9 @@ try {
   assert.equal(await count(),pending);
   assert.equal(await digest(),hash);
   assert.match(await page.textContent('#draw-status'),/已恢复/);
+  assert.match(await page.textContent('#layers-panel-button'),/归鸟/);
+  assert.equal(await page.inputValue('[name=width]'),'4');
+  assert.equal(await page.inputValue('#picker'),'#342c54');
   await capture('04-draft');
   check('重载后逐像素一致',hash);
   await page.setViewportSize({width:390,height:844});
@@ -314,6 +329,13 @@ try {
   await page.waitForSelector('#goto-error',{state:'hidden'});
   const next = await digest(live);
   assert.notEqual(next,last);
+  await page.reload();
+  await page.waitForSelector('#live-preview:visible');
+  assert.match(await page.textContent('#layers-panel-button'),/晚星/);
+  assert.equal(await page.inputValue('#brush-fill'),'radial');
+  assert.equal(await page.inputValue('#brush-coordinate-0'),'830');
+  assert.equal(await digest(live),next);
+  check('指令端刷新后沿用自定义圆心、径向填色和所在层',true);
   await fill(dsl,star+'\nQ 8');
   await page.waitForSelector('#goto-error');
   assert.match(await page.textContent('#preview-status'),/第 2 笔，第 \d+ 行/);

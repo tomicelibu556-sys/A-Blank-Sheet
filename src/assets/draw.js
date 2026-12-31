@@ -69,7 +69,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   let steps = [], redo = [], strokes = [], history = previous;
   let { opId, csrf } = canvas.dataset;
   let pointer = null, origin, total = 0, busy = false, frame, backing, cached;
-  let attempted = null, draftWarning = '';
+  let attempted = null, draftWarning = '', brushState, submitted = false;
   const locked = () => busy || pointer !== null;
   const scene = () => history;
 
@@ -80,7 +80,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   }
   function persist() {
     if (!tools.draft) return;
-    draftWarning = tools.draft.save({ steps, redo, attempted, opId }) ? '' :
+    draftWarning = tools.draft.save({ steps, redo, attempted, opId, brushState:tools.snapshot?.() }) ? '' :
       '本标签页未能保存最新草稿，刷新或离开前请先交棒。';
   }
   function resume() {
@@ -99,6 +99,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       }
       steps = draft.steps;
       redo = draft.redo;
+      brushState = draft.brushState;
       if (isOperationId(draft.opId)) {
         opId = draft.opId;
         attempted = draft.attempted;
@@ -292,6 +293,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       });
       const data = await response.json();
       if (response.ok && data.location) {
+        submitted = true;
         tools.draft?.clear();
         return location.assign(data.location);
       }
@@ -308,8 +310,11 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   }
   control('submit').onclick = () => submit('commitTurn');
   control('submit-finish').onclick = () => submit('commitAndFinish');
+  window.addEventListener('pagehide',()=>{
+    if (!submitted && (steps.length || redo.length)) persist();
+  });
   repaint(resume());
-  return { locked, restore, apply, scene, hasChanges: () => strokes.length > 0 };
+  return { locked, restore, apply, scene, brushState, hasChanges: () => strokes.length > 0 };
 }
 
 function setup(canvas) {
@@ -320,6 +325,7 @@ function setup(canvas) {
   let inspector;
   const tools = {
     draft: tabDraft(canvas.dataset.sheetId,'human',canvas.dataset.revision),
+    snapshot: () => inspector?.snapshot(),
     mode: 'pen',
     remember: bindPalette(canvas),
     diameter: () => +diameter.value,
@@ -345,6 +351,7 @@ function setup(canvas) {
     selecting:()=>inspector?.selecting(), hit:p=>inspector?.hit(p) });
   inspector = bindInspector({ author:'human', surface:canvas, view, scene:draw.scene, apply:draw.apply,
     active:()=>!draw.locked(), status:message=>byId('draw-status').textContent=message });
+  inspector.resume(draw.brushState);
   list.onchange = () => { if (list.value) draw.restore(+list.value); };
   diameter.oninput = () => { byId('diameter').textContent = diameter.value; };
   for (const button of modes) button.onclick = () => {
