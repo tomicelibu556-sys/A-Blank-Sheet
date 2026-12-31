@@ -1,0 +1,72 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "跨轮改笔、扩纸与图层",
+    "result": {
+      "frames": 27,
+      "diffs": [],
+      "phases": []
+    }
+  },
+  {
+    "check": "手绘、透明度与交错擦除",
+    "result": {
+      "frames": 46,
+      "diffs": [],
+      "phases": []
+    }
+  },
+  {
+    "check": "半透明笔迹与第九组擦除 · 0.53",
+    "result": {
+      "frames": 26,
+      "diffs": [],
+      "phases": []
+    }
+  },
+  {
+    "check": "半透明笔迹与第九组擦除 · 0",
+    "result": {
+      "frames": 26,
+      "diffs": [],
+      "phases": []
+    }
+  },
+  {
+    "check": "同一笔两段 Q",
+    "result": {
+      "frames": 7,
+      "diffs": [],
+      "phases": [
+        {
+          "fraction": 0,
+          "left": 0,
+          "right": 0
+        },
+        {
+          "fraction": 0.25,
+          "left": 263,
+          "right": 0
+        },
+        {
+          "fraction": 0.5,
+          "left": 523,
+          "right": 0
+        },
+        {
+          "fraction": 0.75,
+          "left": 523,
+          "right": 267
+        },
+        {
+          "fraction": 1,
+          "left": 523,
+          "right": 511
+        }
+      ]
+    }
+  }
+]

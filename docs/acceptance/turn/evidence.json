@@ -1,0 +1,59 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "第一轮 · 先生接棒先看到空白，跳到最后与进入画室逐像素一致",
+    "result": {
+      "width": 1000,
+      "height": 700,
+      "sample": [],
+      "hash": "bceed0fa6e4a3366c6e2af1bb6a6fc631bf2b54329f3f7cd470b1c495f90fd61"
+    }
+  },
+  {
+    "check": "小龙接棒 · 封面、隐藏、再显示、进门和重载，播放前所有绘画请求",
+    "result": [
+      "before.svg",
+      "before.svg",
+      "before.svg",
+      "before.svg",
+      "before.svg"
+    ]
+  },
+  {
+    "check": "#turn-canvas 滚轮缩放、拖动",
+    "result": {
+      "factor": 1.6160786246030678,
+      "dy": 45
+    }
+  },
+  {
+    "check": "第二轮 · 两笔心形，暂停时静止，第一笔、末帧、重看与鼠标原笔像素一致。缩放和拖动后对比不移位",
+    "result": {
+      "firstHalf": "ba6879f00866a5c4bda6817b2d495e693c956ac54caa38e9ee353933954dab98",
+      "secondHalf": "01a393029bc6e977b2f818561e813c6f944367d06e8b749545eec74fe1ba30f0"
+    }
+  },
+  {
+    "check": "#sheet-image 滚轮缩放、拖动",
+    "result": {
+      "factor": 1.6160613738738738,
+      "dy": 45
+    }
+  },
+  {
+    "check": "两端弹出回看都没有销毁原画页，小龙追加半句、自动预览和手动试画均保留",
+    "result": true
+  },
+  {
+    "check": "第三轮跨轮改色并结画 · 只播放本轮，完整回放、末帧、成品 PNG 像素一致",
+    "result": {
+      "width": 1000,
+      "height": 700,
+      "sample": [],
+      "hash": "6c396c733422ecbdf5322517f7846617316aa4ba2940bd0beae55e3b0d2ab7d2"
+    }
+  }
+]
