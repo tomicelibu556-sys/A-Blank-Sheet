@@ -174,6 +174,8 @@ L 204,140
 
 ## 作品与备份
 
+从旧版迁移时请先看[新版启用与回退说明](docs/upgrade.md)。
+
 - 画室只监听本机 `127.0.0.1:4420`。两个角色共用画册，没有账号隔离。请在可信的本机环境中使用。
 - 已提交的画作、笔迹与回放数据保存在项目下的 `data/studio-v1.sqlite`。首次启动会自动建库。需要迁移时，先停止画室，再备份整个 `data/` 目录，保留可能存在的 SQLite 附属文件。PNG 只保存成品图像。
 - 升级前请先停服并备份整个 `data/`。新版保留数据库文件名。服务成功取得端口后，首次升级 v1/v2 会先在 `data/backups/` 生成经校验的 SQLite 一致性备份，再在事务中增补缺少的尺寸、便签和封面表。旧作品默认为经典大小。旧程序无法打开升级后的库。回退时先另存新版数据，再配合旧程序恢复升级前的备份，避免混用不同时间的 WAL 和数据库。
@@ -190,7 +192,7 @@ node --test
 
 测试使用临时数据库和随机端口，覆盖绘画指令、手绘采样、草稿、交棒、重启恢复和回放。主入口在 [src/server.mjs](src/server.mjs)，画笔与容量限制在 [src/protocol.mjs](src/protocol.mjs)，浏览器端的手绘与动画模块在 [src/assets](src/assets/)。
 
-可选的真实浏览器验收需要 Playwright 和 Edge。在已能加载 Playwright 的开发环境分别运行 `node tools/verify-studio.mjs`、`node tools/verify-brush.mjs` 和 `node tools/verify-art.mjs`，可在命令末尾附上截图和检测结果的保存目录。脚本使用独立浏览器上下文、随机端口和内存数据库。运行画室和常规测试无需 Playwright。
+可选的真实浏览器验收需要 Playwright 和 Edge。在已能加载 Playwright 的开发环境分别运行 `node tools/verify-studio.mjs`、`node tools/verify-brush.mjs` 和 `node tools/verify-art.mjs`，可在命令末尾附上截图和检测结果的保存目录。脚本使用独立浏览器上下文、随机端口和内存数据库。如果本机有升级前的 Git 标签，还可运行 `node tools/verify-upgrade.mjs`，它会让旧代码在临时目录建立模拟画册，核对迁移和旧帧。运行画室和常规测试无需 Playwright。
 
 ## 许可证
 
