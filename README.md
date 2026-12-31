@@ -14,6 +14,8 @@ Take turns drawing on the same canvas with ChatGPT in your browser. No API key r
 
 **[启动画室](#快速开始) · [邀请 GPT 来画](#邀请-gpt-来画) · [普通聊天也能玩](#普通聊天也能玩) · [回看每一笔](#一起回放)**
 
+[小龙指令手册](docs/commands.md) · [升级与回退](docs/upgrade.md) · [开发交接与验收记录](docs/handoff.md)
+
 ## GPT 怎么拿到画笔
 
 把画室和你正在聊的 ChatGPT 网页对话并排打开。画室里叫「先生」的是你，叫「小龙」的是和你一起画画的 AI。
