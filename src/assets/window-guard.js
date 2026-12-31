@@ -135,7 +135,7 @@ export function guardWindow({ sheetId, revision, author, snapshot, onStale }) {
     if (player) player.disabled = true; // Its embedded URL is pinned to the old revision.
     document.getElementById('last-dialog')?.close();
     document.querySelector('main .bar').after(banner);
-    for (const a of document.querySelectorAll('#expand, .bar a[href$="/finish"]')) {
+    for (const a of document.querySelectorAll('#expand, #turn-finish, #draw-finish')) {
       a.removeAttribute('href');
       a.setAttribute('aria-disabled','true');
     }
@@ -151,8 +151,8 @@ if (typeof document !== 'undefined') {
   if (paper) {
     const {sheetId, studioRevision} = paper.dataset;
     const receipt = location.hash.match(/^#committed=(.+)$/)?.[1];
-    if (isOperationId(receipt)) {
-      acknowledgeDraft(sheetId, +studioRevision, receipt);
+    if (isOperationId(receipt) || location.search === '?receipt=1') {
+      if (isOperationId(receipt)) acknowledgeDraft(sheetId, +studioRevision, receipt);
       const here = new URL(location.href);
       here.hash = '';
       here.searchParams.delete('receipt');

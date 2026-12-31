@@ -22,6 +22,7 @@ for (const name of ['dsl', 'protocol']) {
 }
 const manual = readFileSync(new URL('../docs/commands.md', import.meta.url), 'utf8');
 const example = readFileSync(new URL('../docs/sunset.txt', import.meta.url), 'utf8');
+const boat = readFileSync(new URL('../docs/look.txt', import.meta.url), 'utf8');
 // The form still works without JS. Only these exact local controls may run on
 // private forms. Imported modules are local assets. No network API or inline code.
 const integrity = 'sha256-' + createHash('sha256').update(assets.get('/assets/controls.js')).digest('base64');
@@ -254,6 +255,10 @@ export function createServer({
     const finished = sheet.status === 'finished';
     const last = sheet.turn_count ? store.lastTurn(id) : null;
     if (last && last.turn_no !== sheet.turn_count) stale();
+    // A link in an old editor must never mint a fresh form for the next
+    // artist, including when the two windows cannot exchange broadcasts.
+    if (['expand','finish'].includes(route) && query.rev !== undefined && integer(query.rev) !== sheet.revision)
+      return send(res, 409, html.renderMoved(sheet), 'text/html', 'guard');
     if (route === 'last' || route === 'before.svg' || route === 'api/last') {
       if (!last && route === 'last') return page(res, html.renderNoTurn(sheet));
       if (!last) fail(404, 'NO_TURN', '还没有交棒的笔迹。');
@@ -376,6 +381,8 @@ export function createServer({
         expected_revision: revision, strokes, now: now() });
       const target = result.status === 'finished' ? 'replay' : human ? 'turn' : 'draw';
       const location = `/s/${id}/${target}`;
+      if (route === 'finish') return body.reply === 'json' && author === 'human'
+        ? json(res, 200, {...result, location}) : redirect(res, location + '?receipt=1');
       if (route === 'turn' && isOperationId(body.clientReceipt))
         return redirect(res, location + (target === 'replay' ? '?receipt=1' : '') + '#committed=' + body.clientReceipt);
       return human ? json(res, 200, { ...result, location }) : redirect(res, location);
@@ -433,7 +440,7 @@ export function createServer({
     const body = isGet ? null : await readBody(req, app.url, api);
     if (isGet) {
       if (path === '/health') return json(res, 200, { status: 'ok', service: 'ABlankSheet', port: actualPort });
-      if (path === '/commands') return page(res, html.renderManual(manual, example));
+      if (path === '/commands') return page(res, html.renderManual(manual, example, boat));
       if (path === '/') return page(res, html.renderHome({
         watch: store.watchSettings().map(w => ({...w, token:sign('watch', w.author, w.version, w.enabled ? '0' : '1')})),
         sheets: store.album().map(s => ({ ...s,
@@ -467,9 +474,11 @@ export function createServer({
       // without a broadcast, return the submitted text to this tab only.
       if (error instanceof StoreError && error.statusCode === 409 && ['view','preview','turn'].includes(route)) {
         const sheet = store.getSheet(id), revision = integer(body.expected_revision);
-        if (revision !== sheet.revision && eq(body.csrf, sign(id, 'xiaolong', revision)))
+        if ((revision !== sheet.revision || error.code === 'STALE_DRAFT') && eq(body.csrf, sign(id, 'xiaolong', revision)))
           return send(res, 409, html.renderConflict({sheet, revision, dsl:body.dsl}), 'text/html', 'guard');
       }
+      if (error instanceof StoreError && error.statusCode === 409 && ['expand','finish'].includes(route))
+        return send(res, 409, html.renderMoved(store.getSheet(id)), 'text/html', 'guard');
       throw error;
     }
   }

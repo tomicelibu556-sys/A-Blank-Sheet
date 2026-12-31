@@ -11,7 +11,7 @@
 .manual pre{overflow:auto;font:14px/1.65 Consolas,monospace}
 .manual code{background:#ebe9f8;border-radius:4px;padding:1px 4px}
 .manual h2{margin-bottom:0;font-size:22px}
-.manual #sample+pre{max-height:65vh}
+.manual #sample+pre,.manual #look+pre{max-height:65vh}
 .tools [name=width]{width:87px}
 @media(min-width:1100px){
   main:has(#draw-canvas) .viewport.interactive{height:clamp(230px,calc(100dvh - 303px),1300px)}

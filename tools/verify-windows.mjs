@@ -210,6 +210,68 @@ try {
   assert.equal((await json(race,'#conflict-export')).batch,batch);
   record('跨环境扩纸和私密试画相遇时，原文与尚未合入的批次都能找回。');
 
+  const plain = await fresh(a,'human','单独结画');
+  const waiting = await paper(a,plain.url());
+  await draw(waiting);
+  await plain.click('#draw-finish');
+  await plain.click('form[action$="/finish"] button');
+  await plain.waitForURL(/\/replay$/);
+  await guard(waiting);
+  assert.ok(await waiting.isDisabled('#draw-submit'));
+  const early = await fresh(b,'human','先确认，后结画');
+  const completed = await paper(a,early.url());
+  await draw(early);
+  await early.click('#draw-finish');
+  await draw(completed);
+  await completed.click('#draw-submit-finish');
+  await completed.waitForURL(/\/replay$/);
+  await early.click('#draw-finish-confirm [type=submit]');
+  await guard(early);
+  assert.equal((await json(early)).strokes.length,1);
+  assert.equal((await download(early,'#window-guard','另存旧稿 PNG')).toString('ascii',1,4),'PNG');
+  record('仅结画也通知同一浏览器的旧窗口。独立环境下已打开的原页结画确认如遇冲突，保留原手绘并且可导出。');
+
+  const initial = await fresh(a,'xiaolong','两份试画');
+  // The first blocked navigation broadcasts the revision to its own profile.
+  // Use isolated profiles so both stale links are exercised at the server.
+  const third = await profile();
+  const writers = await Promise.all([paper(b,initial.url()),paper(third,initial.url())]);
+  for (const writer of writers) await writer.fill('[name=dsl]',oldText);
+  await preview(initial,ink);
+  const copy = await paper(a,initial.url());
+  await preview(copy,oldText);
+  await initial.click('[value=commitTurn]');
+  await initial.locator('#draw-canvas').waitFor();
+  await guard(copy);
+  const baseURL = initial.url();
+  for (const [i,id] of ['#turn-finish','#expand'].entries()) {
+    const oldWriter = writers[i];
+    const [refused] = await Promise.all([oldWriter.waitForEvent('popup'),oldWriter.click(id)]);
+    await guard(refused);
+    assert.equal(await refused.locator('form,input[name=csrf]').count(),0);
+    assert.equal(await oldWriter.inputValue('[name=dsl]'),oldText);
+    await refused.close();
+  }
+  assert.equal(initial.url(),baseURL);
+  await third.close();
+  assert.equal(await initial.getAttribute('#draw-canvas','data-revision'),'1');
+  record('复制试画链接再修改，原窗口仍能交棒。独立环境旧页尝试扩纸和结画均无新令牌，原文留在原页。');
+
+  const blocked = await profile();
+  await blocked.addInitScript(()=>{Storage.prototype.setItem=()=>{throw new Error('storage unavailable');};});
+  const full = await fresh(blocked,'xiaolong','空间已满');
+  await full.fill('[name=dsl]',ink);
+  await full.click('#append-open');
+  await full.fill('#batch-text',batch);
+  const origin = full.url();
+  await full.click('button[formaction$="/preview"]');
+  await full.locator('#preview-status.warn').waitFor();
+  assert.equal(full.url(),origin);
+  assert.equal(await full.inputValue('#batch-text'),batch);
+  assert.equal(await full.inputValue('[name=dsl]'),ink);
+  await blocked.close();
+  record('禁用浏览器暂存时，未合入批次会阻止离页试画，正文和追加框都留在本页。');
+
   const settings = await a.newPage();
   await settings.goto(app.url);
   await settings.click('#watch-human');

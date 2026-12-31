@@ -134,13 +134,18 @@ test('手册所有片段和完整晚霞可在 1000×700 直接试画，指令、
   const fragments = [...manual.matchAll(/```text\r?\n([\s\S]*?)```/g)].map(m => m[1]);
   assert.equal(fragments.length,6);
   const example = readFileSync(new URL('../docs/sunset.txt',import.meta.url),'utf8');
-  for (const source of [...fragments, example]) {
+  const boat = readFileSync(new URL('../docs/look.txt',import.meta.url),'utf8');
+  for (const source of [...fragments, example, boat]) {
     const s = parse(source);
     roundTrip(s);
     const history = appendTurn([],s,'xiaolong');
     const scene = resolveScene(history,CANVAS);
     const svg = renderCanvasSvg({strokes:history});
     assert.ok(scene.strokes.length);
+    if (source === boat) {
+      assert.equal(s.length,70);
+      assert.equal(scene.layers[0].order,-10);
+    }
     assert.match(svg,/<path /);
     if (source === example) {
       assert.ok(scene.strokes.length > 64);

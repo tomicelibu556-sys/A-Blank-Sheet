@@ -280,6 +280,36 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     confirmFinish.hidden = true;
     finish.focus();
   };
+  confirmFinish.onsubmit = async event => {
+    event.preventDefault();
+    if (stale() || locked() || confirmFinish.hidden) return;
+    // This confirmation discards this window's work only on success. Keep
+    // the canvas and its export controls alive on conflicts and network errors.
+    persist();
+    busy = true;
+    refresh('正在结画…');
+    let message;
+    try {
+      const body = new URLSearchParams(new FormData(confirmFinish));
+      body.set('reply','json');
+      const response = await fetch(confirmFinish.action, {method:'POST', body});
+      if (response.ok) {
+        const result = await response.json();
+        if (result.status !== 'finished') throw new Error();
+        submitted = true;
+        tools.draft?.clear();
+        announceRevision(sheetId, result.revision);
+        return location.assign(result.location);
+      }
+      if (response.status === 409) tools.guard?.conflict();
+      message = '未能结画，旧稿已留在本页。请先核对画纸。';
+    } catch {
+      message = '未能确认结画结果，笔迹已保留。请先核对画纸。';
+    } finally {
+      busy = false;
+      refresh(message);
+    }
+  };
 
   async function submit(action) {
     if (stale() || busy || pointer !== null || !strokes.length) return;
@@ -367,9 +397,6 @@ function setup(canvas) {
   const draw = bindDraw(canvas, previous, tools);
   tools.guard = guardWindow({sheetId:canvas.dataset.sheetId, revision:canvas.dataset.revision,
     author:'human', snapshot:draw.snapshot, onStale:draw.onStale});
-  byId('draw-finish-confirm').addEventListener('submit',e=>{
-    if (tools.guard.stale()) e.preventDefault();
-  });
   const view = bindView(canvas, { drawing:true, locked:draw.locked,
     selecting:()=>inspector?.selecting(), hit:p=>inspector?.hit(p) });
   inspector = bindInspector({ author:'human', surface:canvas, view, scene:draw.scene, apply:draw.apply,
@@ -402,8 +429,11 @@ function setup(canvas) {
     }
   });
   byId('expand').onclick = event => {
-    if (tools.guard.stale() || draw.locked() || (draw.hasChanges() && !confirm('扩展会离开本页，本轮未提交的笔迹无法带到新纸。请先另存。确定继续？')))
-      event.preventDefault();
+    if (tools.guard.stale() || draw.locked()) return event.preventDefault();
+    if (draw.hasChanges() && !confirm('扩展会在新窗口打开。当前未提交的笔迹无法带到新纸。确定继续？'))
+      return event.preventDefault();
+    event.currentTarget.target = draw.hasChanges() ? '_blank' : '_self';
+    event.currentTarget.rel = 'noopener noreferrer';
   };
 }
 

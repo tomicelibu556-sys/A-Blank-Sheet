@@ -214,7 +214,7 @@ test('先生原页确认仅结画，使用独立表单且不提交本轮笔迹',
   const {base,fields,text,replay} = await create();
   assert.notEqual(fields.op_id,attr(text,'op-id'));
   assert.notEqual(fields.csrf,attr(text,'csrf'));
-  assert.equal((await form(base+'/finish',fields)).location,base+'/replay');
+  assert.equal((await form(base+'/finish',fields)).location,base+'/replay?receipt=1');
   assert.deepEqual(JSON.parse((await get(replay,200,xhr)).text).strokes,[]);
 });
 
@@ -599,4 +599,44 @@ test('同一会话两个小龙窗口分别核对，不会让先试画者的交�
   await form(base+'/turn',{...ready.fields,dsl,action:'commitTurn'},303,cookie);
   await get(replaced,409,{...meta(),cookie});
   await get(replaced,404);
+});
+
+test('扩纸和结画绑定来源画纸的版本，过期窗口不会拿到下一位的确认表单', async t=>{
+  const {create,api,form,get} = await fixture(t);
+  const s = await create(), links = ['finish','expand'];
+  const confirmations = [];
+  for (const name of links) {
+    assert.ok(s.text.includes('href="'+s.base+'/'+name+'?rev=0"'));
+    confirmations.push(await get(s.base+'/'+name+'?rev=0'));
+  }
+  await api(s.human,bodyFor(s.text));
+  const turn = await get(s.base+'/turn');
+  for (const [i,name] of links.entries()) {
+    const path = s.base+'/'+name;
+    assert.ok(turn.text.includes('href="'+path+'?rev=1"'));
+    const wrong = await get(path+'?rev=0',409);
+    const posted = await form(path,{...confirmations[i].fields,left:'42'},409);
+    for (const page of [wrong,posted]) {
+      assert.match(page.text,/id="window-guard"/);
+      assert.doesNotMatch(page.text,/<form|canvas\.svg|name="csrf"/);
+    }
+    const current = await get(path+'?rev=1');
+    assert.equal(current.fields.author,'xiaolong');
+    assert.equal(current.fields.expected_revision,'1');
+  }
+});
+
+test('手绘原页单独结画仍只用结画令牌，回执不带未提交笔迹',async t=>{
+  const {create,form,get} = await fixture(t);
+  const s=await create();
+  const body={...s.fields,reply:'json'};
+  await form(s.base+'/finish',{...body,csrf:attr(s.text,'csrf')},403);
+  const result=await form(s.base+'/finish',body,200);
+  const receipt=JSON.parse(result.text);
+  assert.equal(receipt.status,'finished');
+  assert.equal(receipt.location,s.base+'/replay');
+  assert.equal(receipt.revision,1);
+  assert.equal(receipt.stroke_count,0);
+  assert.equal((await form(s.base+'/finish',body,200)).text,result.text);
+  assert.deepEqual(JSON.parse((await get(s.replay,200,xhr)).text).strokes,[]);
 });

@@ -42,7 +42,7 @@ test('逐笔回放标明刚落下的一笔属于谁，白纸不标作者', () =>
 
 test('先生仅结画提供隐藏的原页警告，取消按钮不会提交', () => {
   const s = html.renderDraw({...data,finish:{csrf:'finish-token',op_id:'finish-op'}});
-  assert.match(s,/<a id="draw-finish" href="\/s\/demo\/finish" aria-controls="draw-finish-confirm">仅结画<\/a>/);
+  assert.match(s,/<a id="draw-finish" href="\/s\/demo\/finish\?rev=1" aria-controls="draw-finish-confirm">仅结画<\/a>/);
   const form = s.match(/<form id="draw-finish-confirm" hidden method="post" action="\/s\/demo\/finish">[\s\S]*?<\/form>/)?.[0];
   assert.ok(form);
   for (const [name,value] of Object.entries({csrf:'finish-token',op_id:'finish-op',expected_revision:1,author:'human'}))

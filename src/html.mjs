@@ -199,11 +199,20 @@ export function renderNoTurn(sheet) {
 <a href="${base(sheet)}/${target}">查看当前画纸</a>`);
 }
 
+export function renderMoved(sheet) {
+  const dest = sheet.status === 'finished' ? 'replay' : sheet.current_turn === 'human' ? 'draw' : 'turn';
+  return page('画纸已更新', `<section class="journal" ${revisionData(sheet)}><h1>画纸已在别处更新</h1>
+<p id="window-guard" role="alert">旧窗口不能扩纸或结画。请保留原来的草稿，先核对现在的画面。</p>
+<a href="${base(sheet)}/${dest}" target="_blank" rel="noopener noreferrer">查看当前画纸 ↗</a></section>`, 'window-guard');
+}
+
 export function renderConflict({sheet, revision, dsl}) {
   const url = base(sheet);
+  const moved = revision !== sheet.revision;
   return page('画纸已更新', `<section class="journal" id="turn-conflict" ${revisionData(sheet)}
 data-author="xiaolong" data-expected-revision="${revision}">
-<h1>画纸已在别处更新</h1><p>这一份没有提交。请先保留下面的指令，再在新窗口核对变化。旧稿不会自动合入新回合。</p>
+<h1>${moved ? '画纸已在别处更新' : '这次试画已失效'}</h1><p>这一份没有提交。请先保留下面的指令。旧稿不会自动合入新回合。</p>
+${moved ? '' : `<p><a id="resume-draft" href="${url}/turn">返回同一页签重新试画</a></p>`}
 <textarea id="conflict-dsl" aria-label="本次提交的指令" readonly rows="12">
 ${esc(dsl)}</textarea><div id="conflict-export" class="tools">
 ${sheet.turn_count ? `<a href="${url}/last" target="_blank" rel="noopener noreferrer">回看最近交棒 ↗</a>` : ''}
@@ -239,7 +248,7 @@ export function renderTurn({ sheet, csrf, op_id, dsl = '', guide = 'off', zoom =
   const view = (name, value, label, current) =>
     `<button type="submit" formaction="${url}/view" name="set_${name}" value="${value}" aria-pressed="${value === current}"${value === current ? ' class="primary"' : ''}>${label}</button>`;
   const used = dsl.trim() ? dsl.trim().split(/\n\s*\n/).length : 0;
-  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand">扩展画纸</a><a href="${url}/finish">结画</a>`) +
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand?rev=${sheet.revision}">扩展画纸</a><a id="turn-finish" href="${url}/finish?rev=${sheet.revision}">结画</a>`) +
     `<form method="post" action="${url}/preview" id="turn-editor" autocomplete="off" novalidate>${hidden({ csrf, op_id, expected_revision: sheet.revision, draft_id, guide, zoom, viewport })}
 ${slot ? hidden({clientPreview:slot}) : ''}
 <div class="tools static-only">网格 ${GUIDES.map(g => view('guide', g, g === 'off' ? '关' : g, guide)).join('')}　缩放 ${ZOOMS.map(z => view('zoom', z, z + '×', zoom)).join('')}</div>
@@ -331,13 +340,14 @@ ${notes.map(n=>`<article><div class="bar"><strong>${who(n.author)}</strong><smal
 </div>`);
 }
 
-export function renderManual(raw, example) {
+export function renderManual(raw, example, boat) {
   const guide = raw.split(/^```[^\n]*$/gm).map((block,i)=>{
     if (i%2) return `<pre>${esc(block.trim())}</pre>`;
     return esc(block.trim()).replace(/^#{1,4} (.+)$/gm,'<h2>$1</h2>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
   }).join('');
-  return page('绘画指令', `<article class="manual"><a href="#sample">跳到可直接试画的示例 ↓</a>
-<div>${guide}</div><h2 id="sample">复制到空白画纸试画</h2>
+  return page('绘画指令', `<article class="manual"><p>跳到试画指令　<a href="#look">看看 ↓</a>　<a href="#sample">银龙与月光 ↓</a></p>
+<div>${guide}</div><h2 id="look">看看 · 留一面空帆给下一位画者</h2>
+<pre>${esc(boat?.trim())}</pre><h2 id="sample">银龙与月光 · 复制到空白画纸试画</h2>
 <pre>${esc(example.trim())}</pre></article>`);
 }
 
@@ -361,7 +371,7 @@ function observation() {
 
 export function renderDraw({ sheet, csrf, op_id, finish = {}, strokes = [] }) {
   const url = base(sheet);
-  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand">扩展画纸</a><a id="draw-finish" href="${url}/finish" aria-controls="draw-finish-confirm">仅结画</a>`) +
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand?rev=${sheet.revision}">扩展画纸</a><a id="draw-finish" href="${url}/finish?rev=${sheet.revision}" aria-controls="draw-finish-confirm">仅结画</a>`) +
     `<form id="draw-finish-confirm" hidden method="post" action="${url}/finish">
 ${hidden({ csrf: finish.csrf, op_id: finish.op_id, expected_revision: sheet.revision, author: 'human' })}
 <p role="alert" class="warn">仅结画会丢弃本轮全部未提交笔迹。结画后不能再添笔。</p>

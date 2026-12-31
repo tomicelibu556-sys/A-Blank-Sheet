@@ -229,7 +229,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   batch.value = old?.batch ?? '';
   $('batch').hidden = !batch.value;
   const saved = $('draft-state');
-  let receipt, acknowledged = false;
+  let receipt, acknowledged = false, savedLocally = false;
   function snapshot() {
     // Pagehide can follow visibilitychange before debounce fires. Compare the
     // actual draft, so a second save cannot discard the last valid preview.
@@ -249,6 +249,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
       return;
     }
     const ok = draft.save(snapshot());
+    savedLocally = ok;
     saved.classList.toggle('warn',!ok);
     const ratio = (area.value.length+batch.value.length)/Number(area.dataset.budget);
     const capacity = ratio > .75 ? ' · 指令容量已用 ' + Math.ceil(100*ratio) + '%' : '';
@@ -431,8 +432,11 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   };
   $('redo-last').onclick = () => { if (removed.length) replace(area.value+removed.pop()); };
   $('save-text').onclick = () => saveText(area.value,batch.value);
-  $('expand').onclick = e => {
-    if (guard.stale() || ((area.value || batch.value) && !confirm('扩纸会改变坐标，当前草稿无法带到新纸。请先另存指令。确定继续？'))) e.preventDefault();
+  for (const link of [$('expand'), $('turn-finish')]) link.onclick = e => {
+    if (guard.stale()) return e.preventDefault();
+    // Keep the original draft tab available even if browser storage is full.
+    link.target = area.value || batch.value ? '_blank' : '_self';
+    link.rel = 'noopener noreferrer';
   };
   // Hidden no-script controls must never become the form's implicit action.
   for (const b of form.querySelectorAll('.static-only button')) b.disabled = true;
@@ -457,6 +461,9 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     } else if (!preview()) {
       e.preventDefault();
       code.goLine(fault.line);
+    } else if (recheck && batch.value && !savedLocally) {
+      e.preventDefault();
+      status('追加框还没能暂存。请先合入本轮，或另存指令并清空追加框，再私密试画。',true);
     } else if (confirm && (!verified() || batch.value.trim())) {
       e.preventDefault();
       status('请合入未完成的指令，再次私密试画后确认。',true);
@@ -470,7 +477,10 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   form.addEventListener('formdata', e=>{
     if (recheck) {
       e.formData.set('draft_id','');
-      if (!e.formData.has('clientPreview')) e.formData.set('clientPreview',crypto.randomUUID());
+      // Only a preview redirect continues a chain of revisions. Opening a
+      // copied /d/ URL directly creates an independent editor for rechecks.
+      if (!e.formData.has('clientPreview') || !performance.getEntriesByType('navigation')[0]?.redirectCount)
+        e.formData.set('clientPreview',crypto.randomUUID());
     }
     else if (receipt) e.formData.set('clientReceipt',receipt);
   });
