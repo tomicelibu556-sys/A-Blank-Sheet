@@ -1,0 +1,52 @@
+/* Let wrapped tool rows take their natural height, including inside the
+   smaller dialog. The paper tracks only the space that actually remains. */
+main:has(#turn-player), #turn-player {
+  display: flex;
+  flex-direction: column;
+}
+main:has(#turn-player) { height: 100dvh; padding-bottom: 4px }
+#turn-player { flex: 1; min-height: 0 }
+#turn-player .interactive { flex: 1; min-height: 124px; height: auto }
+main:has(#turn-player[data-embedded="1"]) > header,
+main:fullscreen #turn-player > .bar { display: none }
+#turn-controls {
+  gap: 8px;
+  padding-top: 5px;
+  font-variant-numeric: tabular-nums;
+}
+#turn-controls button { white-space: nowrap }
+#turn-controls #turn-play { min-width: 64px }
+#turn-restart.primary { min-width: 120px }
+#turn-progress {
+  flex: 1 1 130px;
+  min-width: 105px;
+  height: 30px;
+  cursor: pointer;
+}
+#turn-status { min-width: 90px; text-align: center; color: #62656b }
+#turn-status.warn { color: #a63413 }
+#turn-compare {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+#turn-continue { margin: 0 0 0 auto }
+@media (max-width: 920px) {
+  #turn-controls { gap: 5px }
+  #turn-progress { order: -2; flex-basis: calc(100% - 130px) }
+  #turn-status { order: -1; min-width: 120px; text-align: right }
+}
+@media (max-width: 620px) {
+  #turn-player .bar small { text-wrap: balance }
+  #turn-controls { justify-content: center; padding-top: 0 }
+  #turn-continue { margin-left: 0 }
+  #turn-controls button, #turn-controls select { padding: 5px 8px }
+  #turn-restart.primary { min-width: 115px }
+  #turn-player #coord { display: none }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  main:has(#turn-player) > header { padding: 0 }
+  main:has(#turn-player) .brand { font-size: 18px }
+  #turn-player .bar h1 { margin: 3px 0; font-size: 18px }
+  #turn-controls { padding-top: 0 }
+}

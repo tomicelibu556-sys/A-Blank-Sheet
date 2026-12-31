@@ -3,6 +3,7 @@ import { appendTurn, resolveScene } from './scene.js';
 import { paintScene, newPaper } from './paint.js';
 import { bindInspector } from './inspector.js';
 import { tabDraft } from './drafts.js';
+import { guardWindow, saveText } from './window-guard.js';
 
 const $ = id => document.getElementById(id);
 const join = (raw, more) => raw.trim() ? raw.trimEnd() + '\n\n' + more : more;
@@ -201,7 +202,8 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   const size = { width:+viewBox.dataset.w, height:+viewBox.dataset.h };
   const area = form.elements.dsl, batch = $('batch-text'), previous = readHistory();
   const id = form.getAttribute('action').split('/')[2];
-  const draft = tabDraft(id,'xiaolong',form.elements.expected_revision.value);
+  const revision = form.elements.expected_revision.value;
+  const draft = tabDraft(id,'xiaolong',revision);
   const style = () => ({ color:form.elements.color.value, width:+form.elements.width.value,
     opacity:+form.elements.opacity.value });
   const original = { text:area.defaultValue, style:style() };
@@ -227,20 +229,26 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   batch.value = old?.batch ?? '';
   $('batch').hidden = !batch.value;
   const saved = $('draft-state');
-  function persist() {
+  let receipt, acknowledged = false;
+  function snapshot() {
     // Pagehide can follow visibilitychange before debounce fires. Compare the
     // actual draft, so a second save cannot discard the last valid preview.
     const data = input();
     const keepPrevious = lastGood && (lastGood.text !== data.text ||
       JSON.stringify(lastGood.style) !== JSON.stringify(data.style));
+    return {...data, batch:batch.value, viewport:form.elements.viewport.value,
+      brush:inspector?.snapshot(), previous:keepPrevious ? lastGood : undefined,
+      receipt:receipt && verified() && !batch.value.trim() ? receipt : undefined};
+  }
+  function persist() {
+    if (acknowledged) return;
     dirty = false;
     if (!area.value && !batch.value && !original.text) {
       draft.clear();
       saved.textContent = '';
       return;
     }
-    const ok = draft.save({...data, batch:batch.value, viewport:form.elements.viewport.value,
-      brush:inspector?.snapshot(), previous:keepPrevious ? lastGood : undefined});
+    const ok = draft.save(snapshot());
     saved.classList.toggle('warn',!ok);
     const ratio = (area.value.length+batch.value.length)/Number(area.dataset.budget);
     const capacity = ratio > .75 ? ' · 指令容量已用 ' + Math.ceil(100*ratio) + '%' : '';
@@ -252,6 +260,8 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     out.setAttribute('role',alert?'alert':'status');
     out.textContent = message;
   }
+  const guard = guardWindow({sheetId:id, revision, author:'xiaolong', snapshot,
+    onStale() { persist(); refresh(); }});
   const code = codeView(area, no => inspector?.select(previous.length+no));
   fastPaste(area, +area.dataset.budget, msg=>status(msg,true));
   fastPaste(batch, +area.dataset.budget, msg=>{ $('batch-note').textContent = msg; });
@@ -290,8 +300,9 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     $('remove-last').disabled = !used;
     $('redo-last').disabled = !removed.length;
     const changed = !verified() || !!batch.value.trim();
-    for (const b of form.querySelectorAll('button[name=action]')) b.disabled = changed || !valid;
-    if ($('draft-notice')) $('draft-notice').textContent = changed ?
+    for (const b of form.querySelectorAll('button[name=action]')) b.disabled = guard.stale() || changed || !valid;
+    form.querySelector('button[formaction$="/preview"]').disabled = guard.stale();
+    if ($('draft-notice')) $('draft-notice').textContent = guard.stale() ? '旧稿仅在本页试画，请另存指令再离开。' : changed ?
       (batch.value.trim() ? '还有未加入的指令。合入后请重新试画。' : '内容有变化，请点「私密试画」重新核对。') : '已核对这份私密试画。确认交棒后，对方才会看到。';
   }
   function preview(result) {
@@ -314,6 +325,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     return valid;
   }
   function schedule() {
+    receipt = undefined;
     dirty = true;
     clearTimeout(timer);
     status('正在编辑…');
@@ -321,6 +333,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     timer = setTimeout(()=>preview(),area.value.length>150000 ? 420 : 210);
   }
   function replace(raw, checked) {
+    receipt = undefined;
     code.show();
     area.value = raw;
     return preview(checked);
@@ -390,6 +403,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     batch.focus();
   };
   batch.oninput = () => {
+    receipt = undefined;
     $('batch-note').textContent = '';
     refresh();
     dirty = true;
@@ -416,17 +430,9 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     replace(keep);
   };
   $('redo-last').onclick = () => { if (removed.length) replace(area.value+removed.pop()); };
-  $('save-text').onclick = () => {
-    const text = batch.value.trim() ? join(area.value,batch.value) : area.value;
-    const url = URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'A-Blank-Sheet-draft.txt';
-    link.click();
-    setTimeout(()=>URL.revokeObjectURL(url),30000);
-  };
+  $('save-text').onclick = () => saveText(area.value,batch.value);
   $('expand').onclick = e => {
-    if ((area.value || batch.value) && !confirm('扩纸会改变坐标，当前草稿无法带到新纸。请先另存指令。确定继续？')) e.preventDefault();
+    if (guard.stale() || ((area.value || batch.value) && !confirm('扩纸会改变坐标，当前草稿无法带到新纸。请先另存指令。确定继续？'))) e.preventDefault();
   };
   // Hidden no-script controls must never become the form's implicit action.
   for (const b of form.querySelectorAll('.static-only button')) b.disabled = true;
@@ -441,6 +447,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   });
   let recheck = false;
   form.addEventListener('submit',e=>{
+    if (guard.stale()) return e.preventDefault();
     const confirm = e.submitter?.name==='action';
     recheck = e.submitter?.getAttribute('formaction')?.endsWith('/preview');
     if (!confirm && !recheck) return e.preventDefault();
@@ -453,12 +460,27 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     } else if (confirm && (!verified() || batch.value.trim())) {
       e.preventDefault();
       status('请合入未完成的指令，再次私密试画后确认。',true);
+    } else if (confirm) {
+      receipt = crypto.randomUUID();
+      persist();
     }
   });
   // A fresh manual preview does not rely on the previous cache entry still
   // being available after a long drawing session. Handoff always does.
-  form.addEventListener('formdata', e=>{ if(recheck) e.formData.set('draft_id',''); });
+  form.addEventListener('formdata', e=>{
+    if (recheck) {
+      e.formData.set('draft_id','');
+      if (!e.formData.has('clientPreview')) e.formData.set('clientPreview',crypto.randomUUID());
+    }
+    else if (receipt) e.formData.set('clientReceipt',receipt);
+  });
   window.addEventListener('pagehide',()=>{ if (dirty || area.value || batch.value) persist(); });
+  window.addEventListener('pageshow',e=>{
+    if (e.persisted && receipt && !draft.load()) {
+      acknowledged = true;
+      guard.conflict();
+    }
+  });
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden && dirty) persist();
   });

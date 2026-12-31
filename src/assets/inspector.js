@@ -384,6 +384,10 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     <div id="selection-properties"></div>
   </section>
   <span role="status" id="inspector-message" hidden></span>`;
+  // Keep the zoom and coordinate readouts on a stable row as their text
+  // changes. The handoff controls belong with the other paper operations.
+  const turnTools = byId('turn-tools');
+  if (turnTools) byId('sheet-hint').before(turnTools);
   root.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || e.isComposing || !e.target.matches('input')) return;
     e.preventDefault();

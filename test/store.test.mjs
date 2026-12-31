@@ -29,16 +29,16 @@ const human = sheet_id => ({sheet_id, op_id:randomUUID(), action:'commitTurn', e
   author:'human', strokes:[dot,dot], now:1000});
 const error = (code, statusCode = 409) => e => e instanceof StoreError && e.code === code && e.statusCode === statusCode;
 
-test('SQLite 初始化版本、WAL、七张 STRICT 表与索引', t => {
+test('SQLite 初始化版本、WAL、九张 STRICT 表与索引', t => {
   const { filePath } = fixture(t);
   const sql = new DatabaseSync(filePath);
   try {
-    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,3);
+    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,4);
     assert.equal(sql.prepare('PRAGMA journal_mode').get().journal_mode,'wal');
     assert.deepEqual(sql.prepare('PRAGMA table_list').all().filter(r=>r.strict).map(r=>r.name).sort(),
-      ['covers','notes','operations','paper_sizes','sheets','strokes','turns']);
+      ['covers','notes','operations','paper_sizes','sheets','strokes','turns','unseen_turns','watch_settings']);
     assert.equal(sql.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name IN ('operations_create_once','sheets_album')").get().n,2);
-    for (const v of [4,0]) {
+    for (const v of [5,0]) {
       sql.exec('PRAGMA user_version=' + v);
       assert.throws(()=>openStore({filePath}),error('DB_VERSION',500));
     }
@@ -131,14 +131,14 @@ test('v1 迁移只增尺寸表，旧画作、原始采样和旧回执不重写�
   const frame = db.getFrame(sheet.id);
   const sql = connect();
   // Recreate v1 on this test database. Its four tables use the same schema.
-  sql.exec(`DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
+  sql.exec(`DROP TABLE unseen_turns; DROP TABLE watch_settings; DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
     UPDATE operations SET receipt=json_remove(receipt,'$.width','$.height');
     PRAGMA user_version=1;`);
   const rows = () => ['sheets','turns','strokes','operations'].map(table =>
     sql.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
   const before = rows();
   const upgraded = connect(openStore);
-  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,3);
+  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,4);
   assert.deepEqual(upgraded.getFrame(sheet.id), frame);
   assert.deepEqual(upgraded.createSheet(create), sheet);
   assert.deepEqual(upgraded.applyOperation(op), committed);
@@ -331,4 +331,43 @@ test('封面设置可重试、只作用于一张纸，结画后编辑便签与�
   assert.deepEqual(db.getReplay(id),before);
   assert.deepEqual(db.listSheets(),list);
   assert.throws(()=>db.applyOperation({...human(id),expected_revision:1}),error('FINISHED'));
+});
+
+test('先看落笔仅影响开启之后的交棒，设置、成品待看、重复回执和回退旧窗口互不干扰', t=>{
+  const { db, connect } = fixture(t);
+  const old = db.createSheet(), a = db.createSheet(), b = db.createSheet();
+  db.applyOperation(human(old.id));
+  const watch = {author:'xiaolong',version:0,enabled:true};
+  db.setWatch(watch);
+  db.setWatch(watch);
+  assert.equal(db.lastTurn(old.id).pending,false);
+  assert.equal(db.lastTurn(b.id),undefined);
+  assert.throws(()=>db.setWatch({...watch,enabled:false}),error('STALE_WATCH'));
+  const turn = human(a.id);
+  const receipt = db.applyOperation(turn);
+  db.applyOperation({...human(b.id),action:'commitAndFinish'});
+  const other = connect(openStore);
+  assert.equal(other.watchSettings().find(w=>w.author==='human').enabled,false);
+  assert.deepEqual(other.watchSettings().find(w=>w.author==='xiaolong'), {...watch,version:1});
+  assert.equal(other.lastTurn(a.id).recipient,'xiaolong');
+  assert.equal(other.lastTurn(b.id).pending,true);
+  assert.equal(other.album().filter(s=>s.pending).length,2);
+  const first = {sheet_id:a.id,revision:1,turn_no:1};
+  assert.throws(()=>other.reveal({...first,turn_no:2}),error('STALE_REVISION'));
+  assert.equal(other.lastTurn(a.id).pending,true);
+  assert.deepEqual(other.reveal(first),receipt);
+  assert.deepEqual(db.reveal(first),receipt);
+  assert.deepEqual(db.applyOperation(turn),receipt);
+  assert.equal(db.lastTurn(a.id).pending,false);
+  assert.deepEqual(db.getSheet(a.id),receipt);
+  db.setWatch({...watch,author:'human'});
+  const second = other.applyOperation({sheet_id:a.id,action:'commitTurn',author:'xiaolong',expected_revision:1,
+    op_id:randomUUID(),strokes:parseTurnDsl('M 0,0\nL 50,50').strokes});
+  assert.throws(()=>db.reveal(first),error('STALE_REVISION'));
+  other.setWatch({...watch,enabled:false,version:1});
+  assert.equal(db.lastTurn(b.id).pending,false);
+  assert.equal(db.lastTurn(a.id).recipient,'human');
+  assert.equal(db.lastTurn(a.id).first_seq,3);
+  assert.deepEqual(db.getSheet(a.id),second);
+  assert.equal(db.getReplay(b.id).turns.length,1);
 });

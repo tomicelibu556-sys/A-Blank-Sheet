@@ -1,0 +1,4 @@
+#window-guard{position:sticky;top:0;z-index:7;background:#fff6e5;border:1px solid #ead4af;border-radius:8px;padding:9px 12px;color:#714419}
+#window-guard a{padding:2px 5px}
+.bar a[aria-disabled=true]{color:#777;cursor:default;text-decoration:none}
+.old-drafts{font-size:14px;color:#714419;margin:4px 0}

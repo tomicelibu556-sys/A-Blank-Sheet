@@ -184,7 +184,7 @@ function updateLayer(layers, orders, event) {
 // Structured input is normalized by dsl.mjs. Resolve in sequence, so locks,
 // ownership and targets are checked at the exact point of every operation.
 // Records reference layer objects by identity, never by a stale display name.
-export function resolveScene(strokes, size) {
+export function resolveScene(strokes, size, observe) {
   const layers = new Map(), orders = new Map(), records = new Map(), deletes = new Map();
   const hidden = new Set();
   let turn, expanded = 0;
@@ -250,6 +250,15 @@ export function resolveScene(strokes, size) {
       if (size) checkShape(e,e.clip ?? size,seq);
       records.set(seq,{ ink:e, layer });
     } else reject(seq, '未知绘画操作。');
+    // A turn replay needs the same ownership, layer identities and revisions
+    // as a full render. The observer reads the live maps synchronously, once
+    // per operation, without re-resolving every prefix of a long turn.
+    if (observe) {
+      const layer = kind === 'layer' && layers.get(layerKey(author, e.op === 'rename' ? e.value : e.layer));
+      const changed = layer ? [] : kind === 'edit' ? e.targets : kind === 'delete' ? [e.target]
+        : kind === 'restore' ? [deletes.get(e.target)?.target ?? e.target] : [seq];
+      observe(e, changed, layer, records, hidden);
+    }
   }
 
   const visible = [];

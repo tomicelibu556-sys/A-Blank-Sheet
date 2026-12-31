@@ -49,7 +49,7 @@ await verify(async()=>{
     const copy=readdirSync(join(root,'backups')).find(n=>n.endsWith('.sqlite'));
     assert.deepEqual(query(join(root,'backups',copy)),original);
     const migrated=query(filePath);
-    assert.equal(migrated.version,3);
+    assert.equal(migrated.version,4);
     assert.deepEqual(migrated.tables,original.tables);
     const db=openStore({filePath});
     try {

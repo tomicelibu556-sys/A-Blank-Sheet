@@ -9,10 +9,12 @@ import { CANVAS, DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isSize, isDraft
 import { parseTurnDsl } from './dsl.mjs';
 import { renderCanvasSvg, renderGuideSvg } from './svg.mjs';
 import { appendTurn } from './assets/scene.js';
+import { makeTurnFrames } from './assets/turn-frames.js';
 import { openStore, StoreError } from './store.mjs';
 import * as html from './html.mjs';
 
-const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'drafts'].map(name => [
+const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'drafts',
+  'turn-player', 'turn-frames', 'hold', 'turn-tools', 'window-guard'].map(name => [
   `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
 ]));
 for (const name of ['dsl', 'protocol']) {
@@ -23,7 +25,7 @@ const example = readFileSync(new URL('../docs/sunset.txt', import.meta.url), 'ut
 // The form still works without JS. Only these exact local controls may run on
 // private forms. Imported modules are local assets. No network API or inline code.
 const integrity = 'sha256-' + createHash('sha256').update(assets.get('/assets/controls.js')).digest('base64');
-const policy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; ";
+const policy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; ";
 const headers = {
   'Referrer-Policy': 'same-origin',
   'X-Content-Type-Options': 'nosniff',
@@ -33,12 +35,16 @@ const headers = {
 function send(res, status, body, type = 'text/html', active = false) {
   // Keep the private form's entry point pinned. Allow its fixed module graph
   // only on this exact listener, with no fetch/XHR or inline scripts.
+  const assetURL = path => 'http://127.0.0.1:'+res.socket.localPort+path;
   const imports = active === 'controls' ? [...assets.keys()]
-    .filter(path=>!['/assets/controls.js','/assets/draw.js','/assets/animate.js'].includes(path))
-    .map(path=>'http://127.0.0.1:'+res.socket.localPort+path).join(' ') : '';
+    .filter(path=>!['controls','draw','animate','turn-player','turn-frames'].some(name=>path==='/assets/'+name+'.js'))
+    .map(assetURL).join(' ') : '';
+  const framing = active === 'embedded' ? "frame-ancestors 'self'; " : "frame-ancestors 'none'; ";
+  const frames = active === 'controls' || active === 'draw' ? "frame-src 'self'; " : '';
   res.writeHead(status, {
     ...headers, 'Content-Type': type + '; charset=utf-8',
-    'Content-Security-Policy': policy + (active === 'controls' ? `script-src '${integrity}' ${imports}; connect-src 'none'`
+    'Content-Security-Policy': policy + framing + frames + (active === 'controls' ? `script-src '${integrity}' ${imports}; connect-src 'none'`
+      : active === 'guard' ? `script-src ${['/assets/window-guard.js','/assets/drafts.js','/protocol.mjs'].map(assetURL).join(' ')}; connect-src 'none'`
       : active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
     ...res.getHeaders(),
   });
@@ -73,6 +79,8 @@ export function allowGet(req) {
   if (req.url === '/health' && !site && !mode && !dest) return true;
   const doc = mode === 'navigate' && dest === 'document';
   if (site === 'same-origin') {
+    if (mode === 'navigate' && dest === 'iframe')
+      return /^\/s\/[\da-f-]{36}\/last\?embedded=1&rev=\d+$/.test(req.url);
     return doc || (['cors', 'same-origin', 'no-cors'].includes(mode) && ['image', 'script', 'empty'].includes(dest));
   }
   return doc && (site === 'none' || (req.url === '/' && ['same-site', 'cross-site'].includes(site)));
@@ -159,10 +167,10 @@ async function beforeMigration(path) {
   const source = new DatabaseSync(path, {readOnly:true});
   try {
     const version = source.prepare('PRAGMA user_version').get().user_version;
-    if (![1,2].includes(version)) return;
+    if (![1,2,3].includes(version)) return;
     const dir = join(dirname(path),'backups');
     mkdirSync(dir,{recursive:true});
-    const name = 'before-v3-'+new Date().toISOString().replaceAll(':','-')+'-'+randomId()+'.sqlite';
+    const name = 'before-v4-'+new Date().toISOString().replaceAll(':','-')+'-'+randomId()+'.sqlite';
     const dest = join(dir,name);
     await backup(source,dest);
     const copy = new DatabaseSync(dest,{readOnly:true});
@@ -208,10 +216,12 @@ export function createServer({
     if (!isDraftId(key) || d?.id !== id || d.owner !== owner) onMissing();
     return d;
   }
-  function saveDraft(res, sheet, owner, input, strokes) {
+  function saveDraft(res, sheet, owner, input, strokes, slot) {
     const expires = prune() + draftTtlMs;
+    // Rechecking one tab must not retire a sibling tab's valid preview.
+    // The slot only narrows replacement. It never authorizes a read.
     for (const [key, draft] of drafts) {
-      if (draft.id === sheet.id && draft.owner === owner) drafts.delete(key);
+      if (draft.id === sheet.id && draft.owner === owner && draft.slot === slot) drafts.delete(key);
     }
     // Bound the in-memory cache by estimated weight as well as namespace
     // count. A large manual preview must not multiply across 256 sessions.
@@ -224,7 +234,7 @@ export function createServer({
       drafts.delete(key);
     }
     const key = randomId();
-    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, input, strokes, expires, weight });
+    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, slot, input, strokes, expires, weight });
     redirect(res, `/s/${sheet.id}/d/${key}`);
   }
 
@@ -242,6 +252,31 @@ export function createServer({
   function get(req, res, id, route, query) {
     const sheet = store.getSheet(id);
     const finished = sheet.status === 'finished';
+    const last = sheet.turn_count ? store.lastTurn(id) : null;
+    if (last && last.turn_no !== sheet.turn_count) stale();
+    if (route === 'last' || route === 'before.svg' || route === 'api/last') {
+      if (!last && route === 'last') return page(res, html.renderNoTurn(sheet));
+      if (!last) fail(404, 'NO_TURN', '还没有交棒的笔迹。');
+      if (route !== 'last' || query.embedded || query.rev !== undefined) {
+        if (integer(query.rev) !== sheet.revision) stale();
+      }
+      if (route === 'before.svg') {
+        const frame = store.getFrame(id, last.first_seq - 1);
+        if (frame.sheet.revision !== sheet.revision) stale();
+        return svg(res, renderCanvasSvg(frame));
+      }
+      if (route === 'api/last')
+        return json(res, 200, makeTurnFrames(currentFrame(sheet).strokes, last.first_seq, sheet));
+    }
+    // Never put the new strokes (even in a hidden template) on the landing
+    // page. A refresh or a second tab is not an acknowledgement.
+    if (route === 'last' || (last?.pending && ['draw','turn','expand','finish','replay','animate'].includes(route))) {
+      const embedded = route === 'last' && query.embedded === '1';
+      const token = sign(id, 'reveal', sheet.revision, last.turn_no);
+      return page(res, html.renderTurnPlayer({sheet, last, embedded, token}), embedded ? 'embedded' : true);
+    }
+    if (last?.pending && ['canvas.svg','frame.svg','api/replay'].includes(route))
+      fail(409, 'NOT_REVEALED', '请先从画册接棒。');
     if (route === 'notes') {
       const author = query.author ?? sheet.current_turn ?? 'human';
       if (!['human','xiaolong'].includes(author)) fail();
@@ -268,14 +303,15 @@ export function createServer({
       if (stroke > sheet.stroke_count) fail();
       if (route === 'frame.svg') return svg(res, renderCanvasSvg(store.getFrame(id, stroke)));
       if (route === 'animate') return page(res, html.renderAnimate({ sheet, stroke }), true);
-      return page(res, html.renderReplay({ ...store.getReplay(id), stroke }));
+      const receipt = query.receipt === '1';
+      return page(res, html.renderReplay({ ...store.getReplay(id), stroke, receipt }), receipt ? 'guard' : false);
     }
     if (route === 'draw' || route === 'turn') {
       const author = route === 'draw' ? 'human' : 'xiaolong';
       if (author !== sheet.current_turn) return page(res, html.renderWaiting({ sheet, author }));
       if (route === 'draw') return page(res, html.renderDraw({
         ...config(sheet, 'human'), finish: config(sheet, 'finish'), strokes: currentFrame(sheet).strokes,
-      }), true);
+      }), 'draw');
       session(req, res);
       return editor(res, sheet);
     }
@@ -297,11 +333,17 @@ export function createServer({
       const previous = currentFrame(sheet).strokes;
       return svg(res, renderCanvasSvg({ sheet, strokes: appendTurn(previous, d.strokes, 'xiaolong') }));
     }
-    return editor(res, sheet, { ...d.input, draft_id: draft[1], preview: !!d.strokes,
+    return editor(res, sheet, { ...d.input, slot:d.slot, draft_id: draft[1], preview: !!d.strokes,
       pending: appendTurn([], d.strokes ?? [], 'xiaolong') });
   }
 
   function post(req, res, id, route, body) {
+    if (route === 'reveal') {
+      const revision = integer(body.reveal_revision), turn_no = integer(body.reveal_turn);
+      if (!eq(body.reveal_token, sign(id, 'reveal', revision, turn_no))) expired();
+      const sheet = store.reveal({sheet_id:id, revision, turn_no});
+      return redirect(res, `/s/${id}/${sheet.status === 'finished' ? 'replay' : sheet.current_turn === 'human' ? 'draw' : 'turn'}`);
+    }
     if (route === 'cover') {
       const version = integer(body.cover_version);
       if (!['0','1'].includes(body.hidden)) fail();
@@ -334,6 +376,8 @@ export function createServer({
         expected_revision: revision, strokes, now: now() });
       const target = result.status === 'finished' ? 'replay' : human ? 'turn' : 'draw';
       const location = `/s/${id}/${target}`;
+      if (route === 'turn' && isOperationId(body.clientReceipt))
+        return redirect(res, location + (target === 'replay' ? '?receipt=1' : '') + '#committed=' + body.clientReceipt);
       return human ? json(res, 200, { ...result, location }) : redirect(res, location);
     }
     if (human) return commit(body.action, body.strokes);
@@ -348,19 +392,21 @@ export function createServer({
     res.setHeader('Referrer-Policy', 'origin');
     const sheet = store.getSheet(id);
     const owner = session(req, res);
+    if (sheet.revision !== revision && (route !== 'turn' || !body.draft_id)) stale();
     const old = body.draft_id ? lookup(id, body.draft_id, owner, route === 'turn' ? staleDraft : missing) : null;
     if (old && old.revision !== revision) stale();
     const input = viewInput(body);
+    const slot = isOperationId(body.clientPreview) ? body.clientPreview : old?.slot;
     const unchanged = matches(old?.input, input);
     if (old && !unchanged) drafts.delete(body.draft_id);
     if (route === 'turn' && unchanged && old.strokes) return commit(body.action, old.strokes);
     if (sheet.revision !== revision || sheet.current_turn !== 'xiaolong') stale();
-    if (route === 'view') return saveDraft(res, sheet, owner, input, unchanged ? old.strokes : null);
+    if (route === 'view') return saveDraft(res, sheet, owner, input, unchanged ? old.strokes : null, slot);
     const parsed = parseTurnDsl(input.dsl, input, sheet);
     if (!parsed.ok || route === 'turn') {
       const e = parsed.error;
       const error = e ? `第 ${e.stroke_no} 笔，第 ${e.line} 行 · ${e.message}` : '内容已变更，请重新试画后确认。';
-      return editor(res, sheet, { ...input, error }, 422);
+      return editor(res, sheet, { ...input, slot, error }, 422);
     }
     try {
       store.validateEdits(id, 'xiaolong', parsed.strokes);
@@ -368,11 +414,11 @@ export function createServer({
       if (e instanceof StoreError && e.statusCode === 422) {
         const line = parsed.locations?.[e.stroke_no - 1];
         const error = line ? e.message.replace(' 笔 ·', ` 笔，第 ${line} 行 ·`) : e.message;
-        return editor(res, sheet, { ...input, error }, 422);
+        return editor(res, sheet, { ...input, slot, error }, 422);
       }
       throw e;
     }
-    return saveDraft(res, sheet, owner, input, parsed.strokes);
+    return saveDraft(res, sheet, owner, input, parsed.strokes, slot);
   }
 
   async function handle(req, res) {
@@ -389,11 +435,18 @@ export function createServer({
       if (path === '/health') return json(res, 200, { status: 'ok', service: 'ABlankSheet', port: actualPort });
       if (path === '/commands') return page(res, html.renderManual(manual, example));
       if (path === '/') return page(res, html.renderHome({
+        watch: store.watchSettings().map(w => ({...w, token:sign('watch', w.author, w.version, w.enabled ? '0' : '1')})),
         sheets: store.album().map(s => ({ ...s,
           cover_token: sign(s.id, 'cover', s.cover_version, s.hidden ? '0' : '1') })),
         csrf: sign('createSheet'), op_id: randomUUID(),
       }));
       if (assets.has(path)) return send(res, 200, assets.get(path), 'text/javascript');
+    } else if (path === '/watch') {
+      const {watch_author:author, watch_value:value, watch_token:token} = body;
+      const version = integer(body.watch_version);
+      if (!['0','1'].includes(value) || !eq(token, sign('watch', author, version, value))) expired();
+      store.setWatch({author, version, enabled:value === '1'});
+      return redirect(res, '/');
     } else if (path === '/sheets') {
       if (!eq(body.csrf, sign('createSheet'))) expired();
       if (!isOperationId(body.op_id)) fail();
@@ -406,8 +459,19 @@ export function createServer({
     if (!match || !isSheetId(match[1]) || (!api && match[2].includes('/') && !match[2].startsWith('d/'))) missing();
     const [, id, suffix] = match, route = api ? 'api/' + suffix : suffix;
     if (isGet) return get(req, res, id, route, parameters(search));
-    if (!['view', 'preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'api/human-turn'].includes(route)) missing();
-    return post(req, res, id, route, body);
+    if (!['view', 'preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'reveal', 'api/human-turn'].includes(route)) missing();
+    try {
+      return post(req, res, id, route, body);
+    } catch (error) {
+      // Native form submission can race the other window's handoff. Even
+      // without a broadcast, return the submitted text to this tab only.
+      if (error instanceof StoreError && error.statusCode === 409 && ['view','preview','turn'].includes(route)) {
+        const sheet = store.getSheet(id), revision = integer(body.expected_revision);
+        if (revision !== sheet.revision && eq(body.csrf, sign(id, 'xiaolong', revision)))
+          return send(res, 409, html.renderConflict({sheet, revision, dsl:body.dsl}), 'text/html', 'guard');
+      }
+      throw error;
+    }
   }
 
   const server = createHttpServer({ requireHostHeader: false }, (req, res) => {

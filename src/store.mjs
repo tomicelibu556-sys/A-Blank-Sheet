@@ -73,6 +73,20 @@ const albumSchema = `
   ) STRICT;
   PRAGMA user_version=3;
 `;
+// A viewing preference belongs to the recipient. A pending reveal is tied to
+// one actual handoff, independent of paper expansions and album changes.
+const watchSchema = `
+  CREATE TABLE watch_settings (
+    author TEXT PRIMARY KEY CHECK(author IN ('human','xiaolong')),
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), version INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE unseen_turns (
+    sheet_id TEXT PRIMARY KEY, turn_no INTEGER NOT NULL,
+    recipient TEXT NOT NULL CHECK(recipient IN ('human','xiaolong')),
+    FOREIGN KEY(sheet_id,turn_no) REFERENCES turns(sheet_id,turn_no)
+  ) STRICT;
+  PRAGMA user_version=4;
+`;
 const selectSheet = `SELECT sheets.*, COALESCE(p.width, ${CANVAS.width}) AS width,
   COALESCE(p.height, ${CANVAS.height}) AS height FROM sheets
   LEFT JOIN paper_sizes p ON p.sheet_id = sheets.id AND p.after_seq = (
@@ -120,10 +134,11 @@ export function openStore({ filePath }) {
       const { user_version } = db.prepare('PRAGMA user_version').get();
       if (user_version === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get())
         db.exec(schema);
-      else if (![1,2,3].includes(user_version))
+      else if (![1,2,3,4].includes(user_version))
         throw new StoreError(500, 'DB_VERSION', '数据库版本不匹配。');
       if (user_version < 2) db.exec(paperSchema);
       if (user_version < 3) db.exec(albumSchema);
+      if (user_version < 4) db.exec(watchSchema);
     });
   } catch (error) {
     db.close();
@@ -144,9 +159,45 @@ export function openStore({ filePath }) {
   // Notes and cover preferences have their own revisions. They never take a
   // turn, alter a drawing's revision, or invalidate a private preview.
   function album() {
-    const settings = new Map(db.prepare('SELECT * FROM covers').all().map(s => [s.sheet_id, s]));
-    return listSheets().map(s => ({ ...s, hidden: !!settings.get(s.id)?.hidden,
-      cover_version: settings.get(s.id)?.version ?? 0 }));
+    return transaction(() => {
+      const settings = new Map(db.prepare('SELECT * FROM covers').all().map(s => [s.sheet_id, s]));
+      const pending = new Set(db.prepare('SELECT sheet_id FROM unseen_turns').all().map(s => s.sheet_id));
+      return listSheets().map(s => ({ ...s, hidden: !!settings.get(s.id)?.hidden,
+        pending: pending.has(s.id), cover_version: settings.get(s.id)?.version ?? 0 }));
+    }, false);
+  }
+
+  function watchSettings() {
+    const rows = new Map(db.prepare('SELECT * FROM watch_settings').all().map(r => [r.author, r]));
+    return AUTHORS.map(author => ({author, enabled: !!rows.get(author)?.enabled, version: rows.get(author)?.version ?? 0}));
+  }
+
+  function setWatch({author, version, enabled}) {
+    if (!validTurn(author, version) || typeof enabled !== 'boolean') invalid('接棒设置无效。');
+    transaction(() => {
+      const old = db.prepare('SELECT * FROM watch_settings WHERE author=?').get(author);
+      if (old?.version === version + 1 && !!old.enabled === enabled) return;
+      if ((old?.version ?? 0) !== version) conflict('STALE_WATCH', '接棒设置已有变化，请重新打开画册。');
+      db.prepare(`INSERT INTO watch_settings VALUES(?,?,?) ON CONFLICT(author) DO UPDATE
+        SET enabled=excluded.enabled, version=excluded.version`).run(author, Number(enabled), version + 1);
+      if (!enabled) db.prepare('DELETE FROM unseen_turns WHERE recipient=?').run(author);
+    });
+  }
+
+  function lastTurn(id) {
+    const row = db.prepare(`SELECT t.*, u.recipient FROM turns t LEFT JOIN unseen_turns u USING(sheet_id,turn_no)
+      WHERE t.sheet_id=? ORDER BY t.turn_no DESC LIMIT 1`).get(id);
+    return row && {...row, pending: !!row.recipient};
+  }
+
+  function reveal({sheet_id: id, revision, turn_no}) {
+    return transaction(() => {
+      const sheet = getSheet(id);
+      if (sheet.revision !== revision || !turn_no || sheet.turn_count !== turn_no)
+        conflict('STALE_REVISION', '这张画纸已有新变化，请从画册重新接棒。');
+      db.prepare('DELETE FROM unseen_turns WHERE sheet_id=? AND turn_no=?').run(id, turn_no);
+      return sheet;
+    });
   }
 
   function setCover({ sheet_id: id, version, hidden }) {
@@ -316,13 +367,16 @@ export function openStore({ filePath }) {
       validateEdits(id, author, strokes);
       const finished = action !== 'commitTurn';
       const turn = sheet.turn_count + Number(inks.length > 0);
+      const next = author === 'human' ? 'xiaolong' : 'human';
       let seq = sheet.stroke_count;
       if (inks.length) {
         db.prepare('INSERT INTO turns VALUES(?,?,?,?,?,?)').run(id, turn, author, seq + 1, seq + inks.length, at);
         const insert = db.prepare('INSERT INTO strokes VALUES(?,?,?,?)');
         for (const ink of inks) insert.run(id, ++seq, turn, ink);
+        db.prepare('DELETE FROM unseen_turns WHERE sheet_id=?').run(id);
+        db.prepare(`INSERT INTO unseen_turns SELECT ?,?,author FROM watch_settings
+          WHERE author=? AND enabled=1`).run(id, turn, next);
       }
-      const next = author === 'human' ? 'xiaolong' : 'human';
       db.prepare(`UPDATE sheets SET revision=revision+1,turn_count=?,stroke_count=?,status=?,
         current_turn=?,updated_at=?,finished_at=? WHERE id=?`)
         .run(turn, seq, finished ? 'finished' : 'active', finished ? null : next, at, finished ? at : null, id);
@@ -331,6 +385,6 @@ export function openStore({ filePath }) {
   }
 
   return { createSheet, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,
-    album, setCover, notes, saveNote,
+    album, setCover, notes, saveNote, watchSettings, setWatch, lastTurn, reveal,
     applyOperation, close: () => db.close() };
 }

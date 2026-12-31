@@ -10,7 +10,7 @@ import { createServer } from '../src/server.mjs';
 import { indexLines } from '../src/assets/editor.js';
 import { tabDraft } from '../src/assets/drafts.js';
 
-test('v2 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端口占用时跳过升级',async t=>{
+for (const version of [2,3]) test(`v${version} 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端口占用时跳过升级`,async t=>{
   const root=mkdtempSync(join(tmpdir(),'sheet-migration-')), filePath=join(root,'simulated.sqlite');
   const dir=join(root,'backups'), db=openStore({filePath});
   const {id}=db.createSheet({title:'模拟纸张',first_turn:'xiaolong',width:900,height:600});
@@ -20,7 +20,8 @@ test('v2 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端
   const before=db.getFrame(id);
   db.close();
   const legacy=new DatabaseSync(filePath);
-  legacy.exec('DROP TABLE notes; DROP TABLE covers; PRAGMA user_version=2;');
+  legacy.exec(`DROP TABLE unseen_turns; DROP TABLE watch_settings;
+    ${version < 3 ? 'DROP TABLE notes; DROP TABLE covers;' : ''} PRAGMA user_version=${version};`);
   const occupied=createServer({filePath:':memory:',port:0}), app=createServer({filePath,port:0});
   t.after(async()=>{
     await occupied.close();
@@ -30,7 +31,7 @@ test('v2 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端
   });
   await occupied.start();
   await assert.rejects(createServer({filePath,port:occupied.port}).start(),{code:'EADDRINUSE'});
-  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version,2);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version,version);
   assert.ok(!existsSync(dir));
   await app.start();
   await app.close();
@@ -38,12 +39,12 @@ test('v2 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端
   assert.equal(copies().length,1);
   const old=new DatabaseSync(join(dir,copies()[0]),{readOnly:true});
   try {
-    assert.equal(old.prepare('PRAGMA user_version').get().user_version,2);
+    assert.equal(old.prepare('PRAGMA user_version').get().user_version,version);
     assert.equal(old.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
     assert.equal(old.prepare('SELECT count(*) AS n FROM strokes').get().n,1);
     assert.equal(old.prepare('SELECT count(*) AS n FROM operations').get().n,2);
   } finally { old.close(); }
-  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version,3);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version,4);
   await app.start();
   await app.close();
   assert.equal(copies().length,1);
@@ -80,6 +81,9 @@ test('页签草稿按画纸、画者与版本隔离，禁用暂存会明确返�
   assert.equal(tabDraft('a','xiaolong',0).load(),undefined);
   assert.deepEqual(a.load().steps,[123]);
   tabDraft('a','xiaolong',1);
+  tabDraft('a','human',2);
+  assert.deepEqual(a.load().steps,[123]);
+  a.clear();
   assert.equal(a.load(),undefined);
   assert.deepEqual(b.load().steps,[456]);
   window.sessionStorage.setItem=()=>{throw Error('quota');};

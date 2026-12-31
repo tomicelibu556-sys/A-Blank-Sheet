@@ -27,6 +27,8 @@ export function bindView(surface, { drawing = false, locked = () => false, selec
   const viewport = document.querySelector('input[name=viewport]');
   document.body.classList.add('ready');
   view.classList.add('interactive');
+  const tools = byId('turn-tools');
+  if (tools?.childElementCount) import('./turn-tools.js').then(({bindTurnTools}) => bindTurnTools(tools));
   let scale, x, y, drag, space = false;
   function render() {
     const w = width * scale, h = height * scale;

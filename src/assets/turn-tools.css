@@ -1,0 +1,18 @@
+.album-title { margin:32px 0 0; gap:10px }
+.album-title h2, #watch-settings { margin:0 }
+#watch-settings summary { color:#624abb }
+#watch-settings details[open] { max-width:340px }
+#turn-tools { gap:6px }
+#zoom-label { min-width:42px; text-align:center }
+#studio-tools #turn-tools { margin-left:auto }
+#turn-tools:empty { display:none!important }
+#compare-last { touch-action:none; user-select:none; -webkit-touch-callout:none }
+.comparing .paper > *:not(#compare-before,#guide),
+.comparing :is(#tip,#detail-lens,#hover-note) { visibility:hidden }
+#compare-before { background:white }
+.comparing #guide { z-index:1 }
+#last-dialog { border:0; padding:0; width:96vw; height:94dvh; border-radius:12px; background:#f6f5f1; overflow:hidden }
+#last-dialog::backdrop { background:#1b1f2466 }
+#last-dialog iframe { display:block; width:100%; height:100%; border:0 }
+#last-dialog>button { position:absolute; top:5px; right:8px; font-size:20px; padding:0 10px; z-index:2 }
+#turn-player[data-embedded="1"]>.tools:first-child { padding-right:44px }

@@ -3,6 +3,7 @@ import { mapPoint, bindPalette, bindView, counter, readHistory } from './control
 import { newPaper, paintStroke, paintScene, savePng } from './paint.js';
 import { bindInspector, makeHitTest } from './inspector.js';
 import { tabDraft } from './drafts.js';
+import { announceRevision, guardWindow } from './window-guard.js';
 import { validateHumanStrokes } from '../dsl.mjs';
 import { CANVAS, LIMITS, isOperationId, inRange } from '../protocol.mjs';
 
@@ -72,6 +73,8 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   let attempted = null, draftWarning = '', brushState, submitted = false;
   const locked = () => busy || pointer !== null;
   const scene = () => history;
+  const snapshot = () => ({steps, redo, attempted, opId, brushState:tools.snapshot?.()});
+  const stale = () => tools.guard?.stale() || submitted;
 
   function rebuild() {
     strokes = steps.flat();
@@ -79,9 +82,9 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     total = samples(strokes);
   }
   function persist() {
-    if (!tools.draft) return;
-    draftWarning = tools.draft.save({ steps, redo, attempted, opId, brushState:tools.snapshot?.() }) ? '' :
-      '本标签页未能保存最新草稿，刷新或离开前请先交棒。';
+    if (!tools.draft || submitted) return;
+    draftWarning = tools.draft.save(snapshot()) ? '' :
+      '本标签页未能保存最新草稿，刷新或离开前请先另存。';
   }
   function resume() {
     const draft = tools.draft?.load();
@@ -112,8 +115,10 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   }
   function refresh(message) {
     status.textContent = [message, draftWarning].filter(Boolean).join(' ');
-    for (const key of ['undo', 'clear', 'submit', 'submit-finish'])
+    for (const key of ['undo', 'clear'])
       control(key).disabled = locked() || !strokes.length;
+    for (const key of ['submit', 'submit-finish'])
+      control(key).disabled = stale() || locked() || !strokes.length;
     control('redo').disabled = locked() || !redo.length;
     control('export').disabled = locked();
     tools.refresh?.(strokes.length, locked(), history);
@@ -264,6 +269,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   });
   control('export').onclick = () => savePng(scene(), canvas);
   finish.onclick = event => {
+    if (stale()) return event.preventDefault();
     if (!strokes.length) return;
     event.preventDefault();
     if (busy || pointer !== null) return;
@@ -276,7 +282,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   };
 
   async function submit(action) {
-    if (busy || pointer !== null || !strokes.length) return;
+    if (stale() || busy || pointer !== null || !strokes.length) return;
     confirmFinish.hidden = true;
     if (attempted && attempted !== action) changed();
     const body = JSON.stringify({ csrf, op_id: opId, action, expected_revision: Number(revision), strokes });
@@ -295,9 +301,13 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       if (response.ok && data.location) {
         submitted = true;
         tools.draft?.clear();
+        announceRevision(sheetId, data.revision);
         return location.assign(data.location);
       }
-      if (response.status === 403 && data.code === 'CSRF_EXPIRED' && data.csrf) {
+      if (response.status === 409 && ['STALE_REVISION','FINISHED','WRONG_TURN','OP_CONFLICT'].includes(data.code)) {
+        tools.guard?.conflict();
+        message = '本轮未提交，请先查看更新。';
+      } else if (response.status === 403 && data.code === 'CSRF_EXPIRED' && data.csrf) {
         csrf = data.csrf;
         message = '服务已重启，笔迹已保留。请再次点击原按钮确认提交。';
       } else message = data.message ?? '提交失败，笔迹已保留。';
@@ -314,7 +324,15 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     if (!submitted && (steps.length || redo.length)) persist();
   });
   repaint(resume());
-  return { locked, restore, apply, scene, brushState, hasChanges: () => strokes.length > 0 };
+  function onStale() {
+    // The warning moves the paper. Finish any active gesture before more
+    // samples arrive so its final segment cannot jump with the layout.
+    end();
+    confirmFinish.hidden = true;
+    if (steps.length || redo.length) persist();
+    refresh('这份旧稿仅在本页试画。');
+  }
+  return { locked, restore, apply, scene, brushState, hasChanges: () => strokes.length > 0, snapshot, onStale };
 }
 
 function setup(canvas) {
@@ -347,6 +365,11 @@ function setup(canvas) {
     },
   };
   const draw = bindDraw(canvas, previous, tools);
+  tools.guard = guardWindow({sheetId:canvas.dataset.sheetId, revision:canvas.dataset.revision,
+    author:'human', snapshot:draw.snapshot, onStale:draw.onStale});
+  byId('draw-finish-confirm').addEventListener('submit',e=>{
+    if (tools.guard.stale()) e.preventDefault();
+  });
   const view = bindView(canvas, { drawing:true, locked:draw.locked,
     selecting:()=>inspector?.selecting(), hit:p=>inspector?.hit(p) });
   inspector = bindInspector({ author:'human', surface:canvas, view, scene:draw.scene, apply:draw.apply,
@@ -379,7 +402,7 @@ function setup(canvas) {
     }
   });
   byId('expand').onclick = event => {
-    if (draw.locked() || (draw.hasChanges() && !confirm('扩展会离开本页，丢弃本轮未提交的笔迹。确定继续？')))
+    if (tools.guard.stale() || draw.locked() || (draw.hasChanges() && !confirm('扩展会离开本页，本轮未提交的笔迹无法带到新纸。请先另存。确定继续？')))
       event.preventDefault();
   };
 }
