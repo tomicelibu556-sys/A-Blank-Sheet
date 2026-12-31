@@ -1,4 +1,5 @@
-import { editState, isEdit } from './assets/scene.js';
+import { readFileSync } from 'node:fs';
+import { editState, isEdit, editingHistory, resolveScene } from './assets/scene.js';
 import { CANVAS, COLOR_GROUPS, DEFAULT_STYLES, GUIDES, PALETTE, WIDTHS, ZOOMS, LIMITS } from './protocol.mjs';
 
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -10,7 +11,8 @@ const hidden = fields => Object.entries(fields).map(([k, v]) =>
 const option = (value, label, selected) =>
   `<option value="${esc(value)}"${selected === value ? ' selected' : ''}>${esc(label)}</option>`;
 
-const css = `
+const css = ['inspector','workbench'].map(name=>readFileSync(new URL('./assets/'+name+'.css',import.meta.url),'utf8')).join('\n');
+const basic = `
 *{box-sizing:border-box}body{margin:0;background:#f6f5f1;color:#1b1f24;font:15px/1.6 system-ui,sans-serif}
 main{max-width:1220px;margin:auto;padding:0 4% 60px}header,.bar,.tools,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header,.bar{justify-content:space-between}header{border-bottom:1px solid #dcdad4;padding:22px 0}
@@ -71,7 +73,8 @@ textarea{display:block;width:100%;font:16px/1.5 monospace;resize:vertical}
 function page(title, body, module) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · A Blank Sheet</title>
-<style>${css}</style></head><body><main><header><a class="brand" href="/"><i class="mark"></i>A Blank Sheet</a>
+<style>${basic}
+${css}</style></head><body><main><header><a class="brand" href="/"><i class="mark"></i>A Blank Sheet</a>
 <a href="/">画册</a></header>${body}</main>${module ? `<script type="module" src="/assets/${module}.js"></script>` : ''}</body></html>`;
 }
 
@@ -91,8 +94,13 @@ export function renderHome({ sheets = [], csrf, op_id }) {
   const cards = sheets.map(s => {
     const done = s.status === 'finished';
     const target = done ? 'replay' : s.current_turn === 'human' ? 'draw' : 'turn';
-    return `<a class="card" href="${base(s)}/${target}"><img alt="" loading="lazy" src="${base(s)}/canvas.svg?rev=${esc(s.revision)}">
-<strong>${esc(s.title)}</strong><small>${done ? '已结画 · 回放' : who(s.current_turn) + '落笔'}　·　${esc(s.stroke_count)} 笔</small></a>`;
+    const cover = s.hidden ? '<span class="blank-cover">封面已隐藏</span>' :
+      `<img alt="" loading="lazy" src="${base(s)}/canvas.svg?rev=${esc(s.revision)}">`;
+    return `<article class="album-item"><a class="card" href="${base(s)}/${target}">${cover}
+<strong>${esc(s.title)}</strong><small>${done ? '已结画 · 回放' : who(s.current_turn) + '落笔'}　·　${esc(s.stroke_count)} 笔</small></a>
+<div class="row"><a href="${base(s)}/notes">便签</a>
+<form method="post" action="${base(s)}/cover">${hidden({ cover_version:s.cover_version,cover_token:s.cover_token,hidden:s.hidden?'0':'1' })}
+<button class="cover-action">${s.hidden?'显示封面':'隐藏封面'}</button></form></div></article>`;
   });
   return page('画册', `<h1>一张白纸</h1>
 <form method="post" action="/sheets" class="row" novalidate>${hidden({ csrf, op_id })}
@@ -101,7 +109,8 @@ export function renderHome({ sheets = [], csrf, op_id }) {
 <select name="size" aria-label="纸张尺寸">${PAPERS.map(p => option(p.key, `${p.label} · ${p.width} × ${p.height}`)).join('')}<option value="custom">自定义</option></select>
 <div class="row dim"><label>宽<input type="number" name="width" min="128" max="4096" value="1600"></label><label>高<input type="number" name="height" min="128" max="4096" value="1120"></label><small>每边 128–4096，共不超过 1200 万像素</small></div>
 <button class="primary">铺开新纸</button></form>
-<h2>画册 · ${cards.length}</h2>${cards.length ? `<div class="album">${cards.join('')}</div>` : '<p class="empty muted">画册还是空的。铺开一张纸，轮流添上几笔吧。</p>'}`);
+<h2>画册 · ${cards.length}</h2>
+<p class="muted">隐藏封面只替换画册缩略图，主动打开仍能查看作品。两位画者共用画册。</p>${cards.length ? `<div class="album">${cards.join('')}</div>` : '<p class="empty muted">画册还是空的。铺开一张纸，轮流添上几笔吧。</p>'}`);
 }
 
 function viewport(sheet, content, { zoom, guide } = {}) {
@@ -140,7 +149,7 @@ function pens({ color, width, opacity = 1 }, recent) {
 <input hidden type="radio" name="color" value="${esc(color)}" id="custom-radio"${custom ? ' checked' : ''}>
 <button type="button" id="eyedrop">吸管</button></div>
 <small id="color-help" class="js-only">输入 #RRGGBB 或 RGB 数值，如 32,80,160</small></div></details>
-<label>线宽<select name="width">${WIDTHS.map(w => option(w, w, width)).join('')}</select></label>
+<label>线宽<input name="width" aria-label="线宽" type="number" min="1" max="200" step="any" value="${esc(width)}" list="widths" required></label><datalist id="widths">${WIDTHS.map(w=>option(w,w,width)).join('')}</datalist>
 <label>不透明度<input type="range" name="opacity" min="0" max="1" step="0.01" value="${esc(opacity)}"><span id="alpha">${Math.round(opacity*100)}%</span></label>`;
 }
 
@@ -156,6 +165,8 @@ function colors(strokes, author) {
   return [...new Set(strokes.filter(s => s.author === author && s.color).map(s => s.color).reverse())].slice(0, 6);
 }
 function describe(s) {
+  if (s.kind === 'layer') return '图层 · ' + s.layer + ' · ' + ({new:'新建',rename:'改名',visible:'显隐',opacity:'透明度',locked:'锁定',order:'排序'})[s.op];
+  if (s.kind === 'edit' || s.kind === 'copy') return (s.kind === 'copy' ? '复制' : '编辑') + ' #' + s.targets.join(', #');
   if (s.erase) return '局部擦除 · 直径 ' + s.width;
   if (s.kind === 'delete') return '删除第 ' + s.target + ' 笔';
   if (s.kind === 'restore') return '恢复第 ' + s.target + ' 笔的擦除内容';
@@ -164,7 +175,7 @@ function describe(s) {
 
 function reference(strokes) {
   const { deleted, restored } = editState(strokes);
-  return strokes.filter(s => s.author === 'xiaolong' && s.kind !== 'restore' &&
+  return [...resolveScene(strokes).strokes, ...strokes.filter(s=>s.kind==='delete')].sort((a,b)=>a.seq-b.seq).filter(s => s.author === 'xiaolong' &&
       !deleted.has(s.seq) && !restored.has(s.seq)).map(s => {
     const p = s.commands?.[0].slice(1).map((n,i) => n + (i ? s.clip?.y ?? 0 : s.clip?.x ?? 0));
     return `<li>#${s.seq} · ${esc(describe(s))}${p ? ' · 起点 ' + esc(p.join(',')) : ''}
@@ -178,27 +189,41 @@ export function renderTurn({ sheet, csrf, op_id, dsl = '', guide = 'off', zoom =
   const view = (name, value, label, current) =>
     `<button type="submit" formaction="${url}/view" name="set_${name}" value="${value}" aria-pressed="${value === current}"${value === current ? ' class="primary"' : ''}>${label}</button>`;
   const used = dsl.trim() ? dsl.trim().split(/\n\s*\n/).length : 0;
-  const max = LIMITS.VECTOR_STROKES_PER_TURN;
-  return page(sheet.title, heading(sheet, `<a id="expand" href="${url}/expand">扩展画纸</a><a href="${url}/finish">结画</a>`) +
-    `<form method="post" action="${url}/preview" id="turn-editor" autocomplete="off">${hidden({ csrf, op_id, expected_revision: sheet.revision, draft_id, guide, zoom, viewport })}
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand">扩展画纸</a><a href="${url}/finish">结画</a>`) +
+    `<form method="post" action="${url}/preview" id="turn-editor" autocomplete="off" novalidate>${hidden({ csrf, op_id, expected_revision: sheet.revision, draft_id, guide, zoom, viewport })}
 <div class="tools static-only">网格 ${GUIDES.map(g => view('guide', g, g === 'off' ? '关' : g, guide)).join('')}　缩放 ${ZOOMS.map(z => view('zoom', z, z + '×', zoom)).join('')}</div>
-<div class="tools"><strong>小龙落笔</strong><span class="spacer"></span>${viewTools(guide)}</div>
+<div class="tools"><strong>小龙落笔</strong><a href="/commands" target="_blank" rel="noopener noreferrer">指令手册</a>${observation()}<span class="spacer"></span>${viewTools(guide)}</div>
+${drawingData(strokes, 'xiaolong',sheet)}<div id="studio-tools"></div>
 ${paper(sheet, { guide, zoom, draft_id: preview ? draft_id : '' })}
-${preview ? '<p class="notice" id="draft-notice">私密试画，仅本次会话可见。改笔后请重新试画。</p>' : ''}
+<div class="desk">${preview ? '<p class="notice" id="draft-notice">私密试画，仅本次会话可见。改笔后请重新试画。</p>' : ''}
 ${error ? `<p class="warn" role="alert">${esc(error)}</p>` : ''}
 <div class="tools">${pens({ color, width, opacity }, colors([...strokes, ...pending], 'xiaolong'))}
 <span class="spacer"></span><button type="button" id="remove-last" class="js-only">撤销末笔</button><button type="button" id="redo-last" class="js-only" disabled>重做</button>
-<output id="count" data-max="${max}">已用 ${used} 笔 · 剩余 ${Math.max(0,max-used)} 笔</output></div>
-<textarea name="dsl" aria-label="绘画指令" rows="5" maxlength="${LIMITS.DSL_LENGTH}" spellcheck="false" placeholder="M 200,350&#10;Q 500,90 800,350">
-${esc(dsl)}</textarea>
+<output id="count">本轮 ${used} 笔</output></div>
+<div id="code-tools" class="tools js-only">
+<button type="button" id="append-open">追加一批</button>
+<button type="button" id="save-text">另存指令</button>
+<button type="button" id="fold-all">分笔</button>
+<label>第<input type="number" id="go-stroke" min="1"  aria-label="本轮笔号">笔</label>
+<button type="button" id="go-button">定位</button>
+<input type="search" id="find-text" aria-label="搜索指令" placeholder="搜索指令或颜色">
+<button type="button" id="find-next">下一个</button>
+<small id="position"></small>
+</div>
+<div id="batch" hidden><textarea id="batch-text" rows="4" wrap="off" spellcheck="false" aria-label="追加指令" placeholder="粘贴下一批指令，原文会保留。"></textarea><div class="tools"><button type="button" class="primary" id="append-apply">加入本轮</button><button type="button" id="append-close">暂时收起</button><output id="batch-note"></output></div></div>
+<div id="code-box"><div id="gutter" aria-hidden="true"></div><div class="code-body"><pre aria-hidden="true" id="syntax"></pre>
+<textarea name="dsl" aria-label="绘画指令" rows="7" wrap="off" data-budget="${LIMITS.DSL_LENGTH}" spellcheck="false" placeholder="M 200,350&#10;Q 500,90 800,350">
+${esc(dsl)}</textarea></div></div>
+<div id="outline" hidden></div>
+<div class="live-line"><small id="draft-state"></small><output id="preview-status" aria-live="polite"></output><button type="button" id="goto-error" hidden>定位错误</button></div>
 <div class="tools"><button class="primary" formaction="${url}/preview">私密试画</button>
 ${preview ? `<button formaction="${url}/turn" name="action" value="commitTurn">确认交棒</button>
 <button formaction="${url}/turn" name="action" value="commitAndFinish">提交并结画</button>` : ''}
-<small>M 起笔，L 直线，Q 控制点与终点。空行分笔，最多 ${max} 笔，每笔最多 ${LIMITS.VECTOR_SEGMENTS_PER_STROKE} 段。</small></div>
+<small>M 起笔，L 直线，Q 控制点与终点。空行分笔，可分批追加。停笔时自动试画，点击「私密试画」核对后交棒。</small></div>
 <details class="instructions"><summary>逐笔换色与橡皮擦 · 查看小龙的笔序</summary>
 <p>左上角为 (0,0)，向右至 ${sheet.width}，向下至 ${sheet.height}。本轮从第 ${sheet.stroke_count+1} 笔开始。可在 M 前另起一行写 <code>PEN 松绿 3 0.6</code>，依次是色名或 #RRGGBB、线宽和不透明度。省略时用上方画笔。</p>
 <p>写 <code>ERASE 24</code> 后换行写 M 和路径，直径可选 1–200。<code>DELETE 7</code> 整笔删除第 7 笔，<code>RESTORE 9</code> 撤销第 9 笔的擦除或删除。每次操作单独占一笔，只影响自己的线条。</p>
-<ul>${reference(strokes) || '<li>还没有可修改的旧笔迹。</li>'}</ul></details></form>
+<ul>${reference(strokes) || '<li>还没有可修改的旧笔迹。</li>'}</ul></details></div></form>
 ${integrity ? `<script type="module" src="/assets/controls.js" integrity="${esc(integrity)}"></script>` : ''}`);
 }
 
@@ -218,32 +243,73 @@ export function renderReplay({ sheet, turns, strokes, stroke = sheet.stroke_coun
   const url = base(sheet);
   const jump = (n, label) => `<a href="${url}/replay?stroke=${esc(n)}">${esc(label)}</a>`;
   const current = strokes[stroke - 1];
-  return page(sheet.title, heading(sheet, `<a class="button primary" href="${url}/animate?stroke=${esc(stroke)}">动画回放</a>`) +
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a class="button primary" href="${url}/animate?stroke=${esc(stroke)}">动画回放</a>`) +
     paper(sheet, { stroke }) + `<nav class="tools">${jump(0, '白纸')} ${stroke ? jump(stroke - 1, '上一笔') : ''}
 ${esc(stroke)} / ${esc(sheet.stroke_count)}${current ? ' · ' + who(current.author) : ''} ${stroke < sheet.stroke_count ? jump(stroke + 1, '下一笔') : ''} ${jump(sheet.stroke_count, '成品')}</nav>
 <div class="tools">${turns.map(t => jump(t.first_seq - 1, `第 ${t.turn_no} 轮 · ${who(t.author)}`)).join('')}</div>
 <details open><summary>笔序</summary><ol>${strokes.map(s => `<li>${jump(s.seq, `${who(s.author)} · ${describe(s)}`)}</li>`).join('')}</ol></details>`);
 }
 
-export function renderError({ statusCode, title, message }) {
-  return page(title, `<h1>${esc(statusCode)} · ${esc(title)}</h1><p>${esc(message)}</p><a href="/">返回画册</a>`);
+export function renderError({ statusCode, title, message, recover }) {
+  const link = recover ? `<p><a id="resume-draft" href="/s/${esc(recover)}/turn">返回同一页签的画纸，尝试恢复草稿</a></p>` : '';
+  return page(title, `<h1>${esc(statusCode)} · ${esc(title)}</h1><p>${esc(message)}</p>${link}<a href="/">返回画册</a>`);
 }
 
-// The drawing surface needs committed geometry to cut holes. Keep sampling
-// times and turn history behind the original finished-only replay boundary.
-function drawingData(strokes) {
-  const { deleted, restored } = editState(strokes);
-  return strokes.map(({ start_ms, turn_no, ...s }) => {
-    if (s.author !== 'human' && (deleted.has(s.seq) || restored.has(s.seq) || s.target))
-      return { seq: s.seq, kind: 'hidden' };
+function journalLink(sheet, author = sheet.current_turn) {
+  const q = author ? '?author=' + author : '';
+  return `<a href="${base(sheet)}/notes${q}" target="_blank" rel="noopener noreferrer">便签</a>`;
+}
+
+const displayDate = value => new Date(value).toLocaleString('zh-CN', { hour12: false });
+
+export function renderNotes({ sheet, author, note_id, notes, token }) {
+  const url = base(sheet) + '/notes';
+  const edit = (key, version, text='') => `<form action="${url}" method="post">
+${hidden({ author, note_id: key, version, note_token: token(key, version) })}
+<textarea aria-label="${version ? '修改便签' : '新便签'}" name="text" required rows="4" maxlength="4000" placeholder="记下今天的日期、这幅画的名字，或留给对方的一句话…">
+${esc(text)}</textarea><div class="tools"><button class="primary">${version ? '保存修改' : '留下便签'}</button><small>署名 · ${who(author)}</small></div></form>`;
+  const roles = ['human','xiaolong'].map(a => `<a class="button${author===a?' primary':''}" href="${url}?author=${a}">${who(a)}</a>`).join('');
+  return page('画作便签', `<div class="journal"><h1>${esc(sheet.title)}</h1>
+<small>画作便签　·　创作于 ${displayDate(sheet.created_at)}</small>
+<div class="tools">我以谁的身份留言　${roles}</div>
+<p class="muted">两人共享便签。可以切换署名，各自编辑。便签与交棒、画面和导出相互独立。</p>
+${edit(note_id, 0)}
+${notes.map(n=>`<article><div class="bar"><strong>${who(n.author)}</strong><small>${displayDate(n.created_at)}${n.version>1?'　修改于 '+displayDate(n.updated_at):''}</small></div>
+<p>${esc(n.text)}</p>${n.author===author ? `<details><summary>编辑便签</summary>${edit(n.id,n.version,n.text)}</details>` : ''}</article>`).join('')}
+</div>`);
+}
+
+export function renderManual(raw, example) {
+  const guide = raw.split(/^```[^\n]*$/gm).map((block,i)=>{
+    if (i%2) return `<pre>${esc(block.trim())}</pre>`;
+    return esc(block.trim()).replace(/^#{1,4} (.+)$/gm,'<h2>$1</h2>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
+  }).join('');
+  return page('绘画指令', `<article class="manual"><a href="#sample">跳到可直接试画的示例 ↓</a>
+<div>${guide}</div><h2 id="sample">复制到空白画纸试画</h2>
+<pre>${esc(example.trim())}</pre></article>`);
+}
+
+function drawingData(strokes, author, sheet) {
+  // Share the geometry needed for selection, never the original sampling
+  // timestamps or the other artist's discarded revisions.
+  const data = editingHistory(strokes, author).map(({ start_ms, turn_no, ...s }) => {
     if (s.points) s.points = s.points.map(([x,y]) => [x,y]);
+    if (turn_no) s.round = turn_no;
     return s;
   });
+  return `<template id="committed" data-round="${sheet.turn_count+1}">${esc(JSON.stringify(data))}</template>`;
+}
+
+function observation() {
+  return `<button id="lens" type="button" class="js-only" aria-pressed="false">放大镜</button>
+<details id="jump" class="js-only"><summary>坐标</summary><div class="row">
+<label>X <input type="number" step="any" id="jump-x"></label><label>Y <input type="number" step="any" id="jump-y"></label>
+<button type="button" id="jump-go">前往</button><small id="jump-message"></small></div></details>`;
 }
 
 export function renderDraw({ sheet, csrf, op_id, finish = {}, strokes = [] }) {
   const url = base(sheet);
-  return page(sheet.title, heading(sheet, `<a id="expand" href="${url}/expand">扩展画纸</a><a id="draw-finish" href="${url}/finish" aria-controls="draw-finish-confirm">仅结画</a>`) +
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a id="expand" href="${url}/expand">扩展画纸</a><a id="draw-finish" href="${url}/finish" aria-controls="draw-finish-confirm">仅结画</a>`) +
     `<form id="draw-finish-confirm" hidden method="post" action="${url}/finish">
 ${hidden({ csrf: finish.csrf, op_id: finish.op_id, expected_revision: sheet.revision, author: 'human' })}
 <p role="alert" class="warn">仅结画会丢弃本轮全部未提交笔迹。结画后不能再添笔。</p>
@@ -255,17 +321,17 @@ ${hidden({ csrf: finish.csrf, op_id: finish.op_id, expected_revision: sheet.revi
 <label id="eraser-settings" hidden>直径<input id="eraser" type="range" min="1" max="${LIMITS.ERASER_MAX}" value="24"><output id="diameter">24</output></label>
 <span class="spacer"></span><select hidden id="restore-list" aria-label="恢复以前的擦除"></select>
 <button id="draw-undo">撤销</button><button id="draw-redo">重做</button><button id="draw-clear">清空本轮</button>
-<output id="count" data-max="${LIMITS.VECTOR_STROKES_PER_TURN}"></output></div>
-<div class="tools">${viewTools()}<span class="spacer"></span><small id="hint">滚轮缩放 · 空格拖动 · 只擦自己的笔迹</small></div>
-<template id="committed">${esc(JSON.stringify(drawingData(strokes)))}</template>
-${viewport(sheet, `<canvas id="draw-canvas" width="${sheet.width}" height="${sheet.height}" data-sheet-id="${esc(sheet.id)}" data-revision="${esc(sheet.revision)}" data-csrf="${esc(csrf)}" data-op-id="${esc(op_id)}" data-stroke-limit="${LIMITS.HUMAN_POINTS_PER_STROKE}" data-turn-limit="${LIMITS.HUMAN_POINTS_PER_TURN}"></canvas>`)}
+<output id="count"></output></div>
+<div class="tools">${viewTools()}${observation()}<span class="spacer"></span><small id="hint">滚轮缩放 · 空格拖动 · 只擦自己的笔迹</small></div>
+<div id="studio-tools"></div>${drawingData(strokes,'human',sheet)}
+${viewport(sheet, `<canvas id="draw-canvas" width="${sheet.width}" height="${sheet.height}" data-sheet-id="${esc(sheet.id)}" data-revision="${esc(sheet.revision)}" data-csrf="${esc(csrf)}" data-op-id="${esc(op_id)}" data-byte-limit="${LIMITS.HUMAN_BODY_BYTES}" data-turn-limit="${LIMITS.HUMAN_POINTS_PER_TURN}"></canvas>`)}
 <div class="tools"><button id="draw-submit" class="primary">确认交棒</button><button id="draw-submit-finish">提交并结画</button>
 <button id="draw-export">导出 PNG</button><output id="draw-status">正在铺纸…</output></div>`, 'draw');
 }
 
 export function renderAnimate({ sheet, stroke = 0 }) {
-  return page(sheet.title, heading(sheet, `<a href="${base(sheet)}/replay">逐笔回放</a>`) +
-    `<div class="tools">${viewTools()}</div>${viewport(sheet, `<canvas id="replay-canvas" width="${sheet.width}" height="${sheet.height}" data-sheet-id="${esc(sheet.id)}" data-stroke="${esc(stroke)}"></canvas>`)}
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}<a href="${base(sheet)}/replay">逐笔回放</a>`) +
+    `<div class="tools">${viewTools()}${observation()}</div>${viewport(sheet, `<canvas id="replay-canvas" width="${sheet.width}" height="${sheet.height}" data-sheet-id="${esc(sheet.id)}" data-stroke="${esc(stroke)}"></canvas>`)}
 <div class="tools"><button id="replay-play" class="primary">播放</button><button id="replay-prev">上一笔</button><button id="replay-next">下一笔</button>
 <input id="replay-progress" type="range" min="0" max="${esc(sheet.stroke_count)}" value="${esc(stroke)}" aria-label="笔序">
 <select id="replay-speed" aria-label="速度">${[0.5, 1, 2, 4].map(v => option(v, v + '×', 1)).join('')}</select>

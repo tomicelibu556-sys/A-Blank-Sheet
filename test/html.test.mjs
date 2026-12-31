@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import * as html from '../src/html.mjs';
 const evil = '"><script>alert(1)</script>&\'';
 const sheet = {id:'demo',title:evil,current_turn:'human',revision:1,stroke_count:3,turn_count:2};
-const data = {sheet,csrf:evil,op_id:evil,strokes:[{seq:1,color:evil,width:3}],turns:[{turn_no:2,first_seq:3}]};
+const data = {sheet,csrf:evil,op_id:evil,strokes:[{seq:1,kind:'vector',commands:[['M',1,1]],author:'xiaolong',color:evil,width:3}],turns:[{turn_no:2,first_seq:3}]};
 
 test('静态页严格转义，无脚本和内联事件', () => {
   for (const s of [html.renderHome({...data,sheets:[sheet]}),html.renderWaiting(data),html.renderTurn({...data,dsl:evil}),

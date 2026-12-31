@@ -1,4 +1,4 @@
-import { paintScene, paintStroke, whitePaper, savePng } from './draw.js';
+import { paintScene, paintStroke, whitePaper, savePng } from './paint.js';
 import { isEdit } from './scene.js';
 import { bindView } from './controls.js';
 
@@ -29,41 +29,94 @@ export function buildArcLut(stroke) {
   return { points, distances, length };
 }
 
-export function buildTimeline(strokes) {
-  let clock = 0, lastEnd = 0;
-  return strokes.map((s, i) => {
-    const human = s.kind === 'freehand';
-    const sameTurn = i > 0 && s.turn_no === strokes[i - 1].turn_no;
-    if (i) clock += sameTurn && human ? compressPause(s.start_ms - lastEnd) : sameTurn ? 120 : 450;
-    const start = clock;
-    let duration, lut, times;
-    if (s.kind === 'delete' || s.kind === 'restore') {
-      duration = 160;
-    } else if (human) {
-      let dt = 0, previous = 0;
-      times = s.points.map(([, , sample]) => {
-        dt += compressPause(sample - previous);
-        previous = sample;
-        return dt;
-      });
-      lastEnd = s.start_ms + previous;
-      duration = Math.max(1, dt);
-    } else {
-      lut = buildArcLut(s);
-      duration = Math.max(s.erase ? 100 : 1, lut.length / 0.32);
+// Keep just one cumulative distance per command, even for very long paths.
+// Only the currently animated quadratic needs a dense arc-length lookup.
+function vectorDistances(stroke) {
+  const c = stroke.commands;
+  const distances = new Float64Array(c.length);
+  for (let i = 1; i < c.length; i++) {
+    const a = c[i-1].at(-2), b = c[i-1].at(-1);
+    const [op,x,y,u,v] = c[i];
+    if (op === 'L') distances[i] = distances[i-1] + Math.hypot(x-a,y-b);
+    else {
+      let length = 0, px = a, py = b;
+      for (let j = 1; j <= 16; j++) {
+        const t = j / 16, w = 1-t;
+        const nx = w*w*a + 2*w*t*x + t*t*u, ny = w*w*b + 2*w*t*y + t*t*v;
+        length += Math.hypot(nx-px,ny-py);
+        px = nx;
+        py = ny;
+      }
+      distances[i] = distances[i-1] + length;
     }
-    clock += duration;
-    return { start, end: clock, duration, times, lut };
-  });
+  }
+  return distances;
 }
 
-export function prefixAt(points, keys, value) {
+function upperBound(keys, value) {
   let lo = 0, hi = keys.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (keys[mid] <= value) lo = mid + 1;
     else hi = mid;
   }
+  return lo;
+}
+
+export function vectorPrefix(commands, distances, fraction) {
+  const value = fraction * distances.at(-1);
+  const i = upperBound(distances,value);
+  const prefix = commands.slice(0,i);
+  if (i > 0 && i < commands.length && value > distances[i-1]) {
+    const ratio = (value-distances[i-1]) / (distances[i]-distances[i-1]);
+    const a = commands[i-1].at(-2), b = commands[i-1].at(-1);
+    const [op,x,y,u,v] = commands[i];
+    if (op === 'L') prefix.push(['L', a+(x-a)*ratio, b+(y-b)*ratio]);
+    else {
+      const lut = buildArcLut({commands:[['M',a,b],commands[i]]});
+      const len = ratio * lut.length, d = lut.distances;
+      const j = Math.min(upperBound(d,len), d.length-1);
+      const t = (j-1 + (len-d[j-1]) / (d[j]-d[j-1] || 1)) / (d.length-1), w = 1-t;
+      prefix.push(['Q',w*a+t*x, w*b+t*y, w*w*a+2*w*t*x+t*t*u, w*w*b+2*w*t*y+t*t*v]);
+    }
+  }
+  return prefix;
+}
+
+export function buildTimeline(strokes) {
+  let clock = 0, lastEnd;
+  return strokes.map((s, i) => {
+    const human = s.kind === 'freehand';
+    const sameTurn = i > 0 && s.turn_no === strokes[i - 1].turn_no;
+    if (!sameTurn) lastEnd = undefined;
+    if (i) clock += human && lastEnd !== undefined && Number.isFinite(s.start_ms)
+      ? compressPause(s.start_ms - lastEnd) : sameTurn ? 120 : 450;
+    const start = clock;
+    let duration, distances, times;
+    if (s.kind !== 'freehand' && s.kind !== 'vector') {
+      duration = 160;
+    } else if (s.noStroke && s.fill) {
+      duration = 320;
+    } else if (human) {
+      let dt = 0, previous = 0;
+      times = s.points.map(([, , sample = previous]) => {
+        dt += compressPause(sample - previous);
+        previous = sample;
+        return dt;
+      });
+      duration = Math.max(1, dt);
+    } else {
+      distances = vectorDistances(s);
+      duration = Math.max(s.erase ? 100 : 1, distances.at(-1) / 0.32);
+    }
+    if (human) lastEnd = (s.start_ms ?? 0) + (s.points.at(-1)?.[2] ?? 0);
+    clock += duration;
+    return { start, end: clock, duration, times, distances };
+  });
+}
+
+export function prefixAt(points, keys, value) {
+  const lo = upperBound(keys,value);
   const result = points.slice(0, lo);
   if (lo && lo < keys.length && value > keys[lo - 1]) {
     const t = (value - keys[lo - 1]) / (keys[lo] - keys[lo - 1]);
@@ -92,6 +145,11 @@ export async function bindReplay(canvas) {
   const { strokes, turns } = data;
   const timeline = buildTimeline(strokes);
   const count = strokes.length;
+  let top = { name:'base', author:null, opacity:1 };
+  function canOverlay(s) {
+    return !isEdit(s) && (s.layer ?? 'base') === top.name && top.opacity === 1
+      && (top.author === null || s.author === top.author);
+  }
   let completed = 0, clock = 0, previous, frame = null;
   turn.add(new Option('跳到回合', ''));
   for (const t of turns)
@@ -103,15 +161,20 @@ export async function bindReplay(canvas) {
     const active = item && clock > item.start;
     if (active) {
       const s = strokes[completed], elapsed = clock - item.start;
-      const { lut, times, duration } = item;
-      if (lut || times) {
-        const points = lut ? prefixAt(lut.points, lut.distances, lut.length * elapsed / duration)
-          : prefixAt(s.points, times, elapsed);
-        if (points.length) {
-          const partial = { ...s, kind: 'freehand', commands: undefined, points };
-          if (s.erase) paintScene(ctx, [...strokes.slice(0, completed), partial], canvas);
-          else paintStroke(ctx, partial);
-        }
+      const { distances, times, duration } = item;
+      const fraction = elapsed/duration;
+      let partial;
+      if (s.noStroke && s.fill)
+        partial = { ...s, fill:{ ...s.fill, opacity:s.fill.opacity * fraction } };
+      else if (distances) partial = { ...s, closed:false, fill:undefined,
+        commands:vectorPrefix(s.commands,distances,fraction) };
+      else if (times) {
+        const points = prefixAt(s.points,times,elapsed);
+        if (points.length) partial = { ...s, closed:false, fill:undefined, points };
+      }
+      if (partial) {
+        if (canOverlay(s)) paintStroke(ctx,partial);
+        else paintScene(ctx,[...strokes.slice(0,completed),partial],canvas);
       }
     }
     progress.value = completed;
@@ -119,7 +182,8 @@ export async function bindReplay(canvas) {
     const visible = strokes[active ? completed : completed - 1];
     const round = visible ? ` · 第 ${visible.turn_no} 轮 · ${visible.author === 'human' ? '先生' : '小龙'}` : ' · 白纸';
     const edit = visible?.erase ? '局部擦除' : visible?.kind === 'delete' ? '整笔删除'
-      : visible?.kind === 'restore' ? '恢复' : '';
+      : visible?.kind === 'restore' ? '恢复' : visible?.kind === 'layer' ? '整理图层'
+      : visible?.kind === 'edit' ? '修改' : visible?.kind === 'copy' ? '复制' : '';
     status.textContent = `${completed} / ${count} 笔${round}${edit ? ' · ' + edit : active ? ' · 正在落笔' : ''}`;
     control('prev').disabled = !completed && !active;
     control('next').disabled = completed === count;
@@ -130,25 +194,26 @@ export async function bindReplay(canvas) {
     frame = null;
     play.textContent = '播放';
   }
-  function commitNext() {
-    // Replace the animated prefix with the exact original path once.
-    const stroke = strokes[completed++];
-    if (isEdit(stroke)) paintScene(ink, strokes.slice(0, completed), cache);
-    else paintStroke(ink, stroke);
+  function paintThrough(n) {
+    if (n === completed) return;
+    // When playback skips several operations, recompose just the visible frame.
+    if (n < completed || !strokes.slice(completed, n).every(canOverlay)) {
+      top = paintScene(ink, strokes.slice(0, n), cache);
+      completed = n;
+    } else while (completed < n) paintStroke(ink, strokes[completed++]);
   }
   function seek(n) {
     pause();
-    if (n < completed || strokes.slice(completed, n).some(isEdit)) {
-      paintScene(ink, strokes.slice(0, n), cache);
-      completed = n;
-    } else while (completed < n) commitNext();
+    paintThrough(n);
     clock = timeline[n - 1]?.end ?? 0;
     show();
   }
   function tick(now) {
     clock += Math.max(0, now - previous) * Number(speed.value);
     previous = now;
-    while (completed < count && clock >= timeline[completed].end) commitNext();
+    let n = completed;
+    while (n < count && clock >= timeline[n].end) n++;
+    paintThrough(n);
     show();
     if (completed === count) pause();
     else frame = requestAnimationFrame(tick);

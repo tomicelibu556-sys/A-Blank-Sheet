@@ -254,7 +254,7 @@ test('服务重启回填 CSRF，原操作号重发，JSON 来源及容量限制'
   const {app,create,api} = await fixture(t);
   const s = await create(), body = bodyFor(s.text);
   await api(s.human,'{',400);
-  await api(s.human,' '.repeat(4194305),413);
+  await api(s.human,' '.repeat(LIMITS.HUMAN_BODY_BYTES+1),413);
   await api(s.human,{...body,strokes:[{...dot,points:[[0,999,0]]}]},422);
   await app.close();
   await app.start();
@@ -279,14 +279,14 @@ test('草稿内存容量 256，超限只淘汰最早的一份', async t=>{
     await get(drafts[i].location,i===0?404:200,{...meta(),cookie:drafts[i].cookie});
 });
 
-test('全容量手绘提交后回放不丢采样，拒绝多出的第 50001 点', async t=>{
+test('手绘超过原整轮与单笔采样仍可回放，拒绝多出的第 400001 点', async t=>{
   const {create,api,get} = await fixture(t);
   const s = await create();
-  const strokes = [20000,20000,10000].map((n,i)=>({
-    ...dot,start_ms:i*20000,points:Array.from({length:n},(_,j)=>[j%1001,j%701,j]),
+  const strokes = [200000,200000].map((n,i)=>({
+    ...dot,start_ms:i*200000,points:Array.from({length:n},(_,j)=>[j%1001,j%701,j]),
   }));
   const body = {...bodyFor(s.text),action:'commitAndFinish',strokes};
-  await api(s.human,{...body,strokes:[...strokes,{...dot,start_ms:50000}]},422);
+  await api(s.human,{...body,strokes:[...strokes,{...dot,start_ms:400000}]},422);
   await api(s.human,body);
   const result = JSON.parse((await get(s.replay,200,xhr)).text);
   assert.deepEqual(result.strokes.map(s=>s.points),strokes.map(s=>s.points));
@@ -322,9 +322,12 @@ test('64 种颜色 × 24 段 Q，长表单、预览、交棒、结画与读回',
   const pr = await form(base+'/preview',payload,303,cookie);
   const d = await get(pr.location,200,{...meta(),cookie});
   const integrity = d.text.match(/src="\/assets\/controls.js" integrity="(sha256-[^"]+)"/)[1];
-  assert.ok(d.headers['content-security-policy'].includes(`script-src '${integrity}'; connect-src 'none'`));
+  const csp = d.headers['content-security-policy'];
+  assert.ok(csp.includes(`script-src '${integrity}' http://127.0.0.1:`));
+  assert.match(csp,/\/assets\/editor\.js .*; connect-src 'none'/);
+  assert.doesNotMatch(csp,/script-src 'self'|\/assets\/(?:draw|animate)\.js/);
   assert.doesNotMatch(d.text,/localStorage|sessionStorage/);
-  assert.match(d.text,/已用 64 笔 · 剩余 0 笔/);
+  assert.match(d.text,/本轮 64 笔/);
   const preview = (await get(pr.location+'.svg',200,{...img,cookie})).text;
   assert.doesNotMatch((await get(base+'/canvas.svg?rev=0',200,img)).text,/#543210/);
   await form(base+'/turn',{...d.fields,dsl:full,action:'commitAndFinish'},303,cookie);
@@ -374,4 +377,108 @@ test('扩纸需独立令牌，旧版试画无法交棒，不能删除或恢复�
   await api(s.human,body);
   assert.equal((await get(base+'/frame.svg?stroke=3',200,img)).text,preview);
   await get(base+'/expand',409);
+});
+
+function formFields(page,action) {
+  return [...page.text.matchAll(/<form\b[^>]*>[\s\S]*?<\/form>/g)]
+    .filter(([html])=>html.includes('action="'+action+'"')).map(([html])=>hidden(html));
+}
+
+test('便签令牌绑定画纸、署名、便签和版本，保留换行并转义文字',async t=>{
+  const {get,form,create} = await fixture(t);
+  const a = await create(), b = await create(), url = a.base+'/notes';
+  await get(url+'?author=other',400);
+  const [fields] = formFields(await get(url+'?author=xiaolong'),url);
+  const payload = {...fields,text:'落日\r\n</textarea><script>42</script>'};
+  await form(b.base+'/notes',payload,403);
+  for (const change of [{author:'human'},{version:'1'},{note_id:b.id},{note_token:a.fields.csrf}])
+    await form(url,{...payload,...change},403);
+  await form(url,payload,403,null,{origin:'null'});
+  await form(url,{...payload,text:' '},400);
+  assert.equal((await form(url,payload)).location,url+'?author=xiaolong');
+  await form(url,payload);
+  const owner = await get(url+'?author=xiaolong'), visitor = await get(url+'?author=human');
+  for (const page of [owner,visitor]) {
+    assert.match(page.text,/<strong>小龙<\/strong>/);
+    assert.match(page.text,/落日\n&lt;\/textarea&gt;&lt;script&gt;42&lt;\/script&gt;/);
+    assert.doesNotMatch(page.text,/<script\b/);
+    assert.equal(page.text.match(/<article>/g).length,1);
+  }
+  assert.equal(formFields(visitor,url).length,1);
+  const [,edit] = formFields(owner,url);
+  assert.equal(edit.note_id,fields.note_id);
+  assert.equal(edit.version,'1');
+  const updated = {...edit,text:'晚霞'};
+  await form(url,{...updated,author:'human'},403);
+  await form(url,updated);
+  await form(url,updated);
+  assert.match((await form(url,{...edit,text:'迟来的保存'},409)).text,/STALE_NOTE/);
+  const fresh = await get(url);
+  assert.match(fresh.text,/晚霞/);
+  assert.doesNotMatch(fresh.text,/迟来的保存|落日/);
+  assert.doesNotMatch((await get(b.base+'/notes')).text,/晚霞|落日/);
+});
+
+test('画册按作品隐藏封面，重启后仍无原图地址，主动打开和恢复封面正常',async t=>{
+  const {app,get,form,api,create} = await fixture(t);
+  const a = await create(), b = await create();
+  await api(a.human,{...bodyFor(a.text),action:'commitAndFinish'});
+  const url = a.base+'/cover', source = a.base+'/canvas.svg?rev=1';
+  const home = await get('/'), [hide] = formFields(home,url);
+  assert.ok(home.text.includes(source));
+  assert.equal(hide.hidden,'1');
+  await form(b.base+'/cover',hide,403);
+  await form(url,{...hide,hidden:'0'},403);
+  await form(url,{...hide,cover_version:1},403);
+  await form(url,{...hide,cover_token:home.fields.csrf},403);
+  await form(url,hide,403,null,{'sec-fetch-site':'cross-site'});
+  assert.equal((await form(url,hide)).location,'/');
+  await form(url,hide);
+  await app.close();
+  await app.start();
+  const saved = await get('/');
+  assert.ok(!saved.text.includes(a.base+'/canvas.svg'));
+  assert.ok(saved.text.includes(b.base+'/canvas.svg?rev=0'));
+  assert.equal(saved.text.match(/<img\b/g).length,1);
+  assert.ok(saved.text.includes('href="'+a.base+'/replay"'));
+  assert.match(saved.text,/class="blank-cover"/);
+  assert.match((await get(source,200,img)).text,/<circle/);
+  assert.match((await get(a.base+'/replay')).text,/frame.svg\?stroke=1/);
+  const [show] = formFields(saved,url);
+  assert.equal(show.hidden,'0');
+  assert.equal(show.cover_version,'1');
+  await form(url,show);
+  assert.ok((await get('/')).text.includes(source));
+});
+
+test('写便签、隐藏封面不影响私密试画、交棒、结画和正式像素来源',async t=>{
+  const {get,form,api,create} = await fixture(t);
+  const {base,fields,cookie,human,replay} = await create('xiaolong');
+  const input = {dsl:'PEN #078382 3\n'+dsl};
+  const {location} = await form(base+'/preview',{...fields,...input},303,cookie);
+  const preview = async () => (await get(location+'.svg',200,{...img,cookie})).text;
+  const svg = await preview();
+  const draft = await get(location,200,{...meta(),cookie});
+  const url = base+'/notes', [note] = formFields(await get(url),url);
+  await form(url,{...note,text:'落笔之前'});
+  await form(base+'/cover',formFields(await get('/'),base+'/cover')[0]);
+  assert.equal(await preview(),svg);
+  await get(location+'.svg',404,img);
+  for (const path of ['/',base+'/draw',url])
+    assert.doesNotMatch((await get(path)).text,/#078382|\/d\/[0-9a-f]{32}/);
+  assert.doesNotMatch((await get(base+'/canvas.svg?rev=0',200,img)).text,/#078382/);
+  await form(base+'/turn',{...draft.fields,...input,action:'commitTurn'},303,cookie);
+  assert.equal((await get(base+'/canvas.svg?rev=1',200,img)).text,svg);
+  const turn = await get(base+'/draw');
+  await api(human,{...bodyFor(turn.text),action:'commitAndFinish'});
+  const before = await get(replay,200,xhr);
+  const [reply] = formFields(await get(url+'?author=human'),url);
+  await form(url,{...reply,text:'下一幅画见'});
+  assert.equal((await get(replay,200,xhr)).text,before.text);
+  assert.equal((await get(base+'/frame.svg?stroke=1',200,img)).text,svg);
+  const journal = await get(url);
+  assert.match(journal.text,/下一幅画见/);
+  assert.match(journal.text,/落笔之前/);
+  assert.doesNotMatch((await get('/')).text,/canvas\.svg|下一幅画见|落笔之前/);
+  await get(base+'/finish',409);
 });

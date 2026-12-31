@@ -29,16 +29,16 @@ const human = sheet_id => ({sheet_id, op_id:randomUUID(), action:'commitTurn', e
   author:'human', strokes:[dot,dot], now:1000});
 const error = (code, statusCode = 409) => e => e instanceof StoreError && e.code === code && e.statusCode === statusCode;
 
-test('SQLite 初始化版本、WAL、五张 STRICT 表与索引', t => {
+test('SQLite 初始化版本、WAL、七张 STRICT 表与索引', t => {
   const { filePath } = fixture(t);
   const sql = new DatabaseSync(filePath);
   try {
-    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,2);
+    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,3);
     assert.equal(sql.prepare('PRAGMA journal_mode').get().journal_mode,'wal');
     assert.deepEqual(sql.prepare('PRAGMA table_list').all().filter(r=>r.strict).map(r=>r.name).sort(),
-      ['operations','paper_sizes','sheets','strokes','turns']);
+      ['covers','notes','operations','paper_sizes','sheets','strokes','turns']);
     assert.equal(sql.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name IN ('operations_create_once','sheets_album')").get().n,2);
-    for (const v of [3,0]) {
+    for (const v of [4,0]) {
       sql.exec('PRAGMA user_version=' + v);
       assert.throws(()=>openStore({filePath}),error('DB_VERSION',500));
     }
@@ -131,14 +131,14 @@ test('v1 迁移只增尺寸表，旧画作、原始采样和旧回执不重写�
   const frame = db.getFrame(sheet.id);
   const sql = connect();
   // Recreate v1 on this test database. Its four tables use the same schema.
-  sql.exec(`DROP TABLE paper_sizes;
+  sql.exec(`DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
     UPDATE operations SET receipt=json_remove(receipt,'$.width','$.height');
     PRAGMA user_version=1;`);
   const rows = () => ['sheets','turns','strokes','operations'].map(table =>
     sql.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
   const before = rows();
   const upgraded = connect(openStore);
-  assert.equal(sql.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,3);
   assert.deepEqual(upgraded.getFrame(sheet.id), frame);
   assert.deepEqual(upgraded.createSheet(create), sheet);
   assert.deepEqual(upgraded.applyOperation(op), committed);
@@ -257,7 +257,7 @@ test('试画和提交同样保护对方，跨轮擦除、整笔删除与恢复�
   assert.deepEqual(db.getFrame(id,2).strokes,strokes.slice(0,2));
 });
 
-test('升级后仅原样重试可取回 v1 的 65 笔回执，新请求仍受每轮 64 笔约束', t => {
+test('升级后可取回 v1 的 65 笔回执，新请求也能保留全部笔迹', t => {
   const { db, connect } = fixture(t);
   const { id } = db.createSheet();
   const request = { ...human(id), strokes: Array(65).fill(dot) };
@@ -269,6 +269,66 @@ test('升级后仅原样重试可取回 v1 的 65 笔回执，新请求仍受每
     JSON.stringify({id,revision:1,stroke_count:65}),new Date().toISOString());
   assert.equal(db.applyOperation(request).stroke_count,65);
   assert.throws(()=>db.applyOperation({...request,strokes:Array(65).fill({...dot,width:3})}),error('OP_CONFLICT'));
-  assert.throws(()=>db.applyOperation({...request,op_id:randomUUID()}),error('STROKE_COUNT',422));
-  assert.equal(db.getSheet(id).revision,0);
+  assert.equal(db.applyOperation({...request,op_id:randomUUID()}).stroke_count,65);
+  assert.equal(db.getSheet(id).revision,1);
+});
+
+test('便签独立版本、署名和时间，双连接重试不重复，旧版编辑不能覆盖新文字', t => {
+  const {db,connect} = fixture(t);
+  const other = connect(openStore);
+  const {id} = db.createSheet(), second = db.createSheet();
+  const before = db.getFrame(id);
+  const first = {sheet_id:id,note_id:randomUUID(),author:'xiaolong',text:'今晚的湖面',version:0,now:1000};
+  db.saveNote(first);
+  other.saveNote({...first,now:2000});
+  const [original] = db.notes(id);
+  assert.equal(original.created_at,new Date(1000).toISOString());
+  assert.equal(original.updated_at,original.created_at);
+  assert.equal(original.author,first.author);
+  assert.equal(original.version,1);
+  const edit = {...first,version:1,now:3000,text:'月光落在湖面'};
+  assert.throws(()=>other.saveNote({...edit,author:'human'}),error('NOT_AUTHOR',403));
+  assert.throws(()=>other.saveNote({...edit,sheet_id:second.id}),error('STALE_NOTE'));
+  other.saveNote(edit);
+  db.saveNote({...edit,now:4000});
+  assert.throws(()=>db.saveNote({...edit,text:'旧页面的修改'}),error('STALE_NOTE'));
+  assert.throws(()=>db.saveNote(first),error('STALE_NOTE'));
+  db.saveNote({...first,note_id:randomUUID(),author:'human',text:'收到。',now:5000});
+  const [reply,revised,...extra] = other.notes(id);
+  assert.equal(extra.length,0);
+  assert.equal(reply.author,'human');
+  assert.deepEqual({...revised},{...original,version:2,updated_at:new Date(3000).toISOString(),text:edit.text});
+  assert.deepEqual(db.notes(second.id),[]);
+  assert.deepEqual(other.getFrame(id),before);
+  assert.equal(other.applyOperation(human(id)).current_turn,'xiaolong');
+});
+
+test('封面设置可重试、只作用于一张纸，结画后编辑便签与封面不改变回放', t => {
+  const {db,connect} = fixture(t);
+  const {id} = db.createSheet(), other = db.createSheet();
+  db.applyOperation({...human(id),action:'commitAndFinish'});
+  const before = db.getReplay(id), list = db.listSheets();
+  const note = {sheet_id:id,note_id:randomUUID(),author:'human',text:'画好了',version:0};
+  for (const text of ['','  \n','abc\0d','龙'.repeat(4001),'\ud800'])
+    assert.throws(()=>db.saveNote({...note,text}),error('INVALID_INPUT',400));
+  db.saveNote(note);
+  const hide = {sheet_id:id,hidden:true,version:0};
+  db.setCover(hide);
+  const reopened = connect(openStore);
+  reopened.setCover(hide);
+  const item = key => reopened.album().find(row=>row.id===key);
+  assert.equal(item(id).hidden,true);
+  assert.equal(item(id).cover_version,1);
+  assert.equal(item(other.id).hidden,false);
+  assert.equal(item(other.id).cover_version,0);
+  assert.throws(()=>db.setCover({...hide,hidden:false}),error('STALE_COVER'));
+  reopened.setCover({...hide,hidden:false,version:1});
+  assert.throws(()=>db.setCover(hide),error('STALE_COVER'));
+  assert.equal(item(id).hidden,false);
+  assert.equal(item(id).cover_version,2);
+  reopened.saveNote({...note,text:'画好了，明天再来',version:1});
+  assert.equal(db.notes(id)[0].version,2);
+  assert.deepEqual(db.getReplay(id),before);
+  assert.deepEqual(db.listSheets(),list);
+  assert.throws(()=>db.applyOperation({...human(id),expected_revision:1}),error('FINISHED'));
 });

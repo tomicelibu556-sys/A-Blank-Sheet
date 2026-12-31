@@ -1,5 +1,3 @@
-// This self-contained module also runs on private forms, pinned by its digest.
-// It never sends commands or stores them outside the editor.
 const byId = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
@@ -9,12 +7,20 @@ export function mapPoint(event, rect, { width = 1000, height = 700 } = {}) {
 }
 
 export function counter(used) {
-  const out = byId('count'), left = Number(out.dataset.max) - used;
-  out.textContent = `已用 ${used} 笔 · ${left < 0 ? '超出 ' + -left : '剩余 ' + left} 笔`;
-  out.classList.toggle('warn', left < 0);
+  byId('count').textContent = '本轮 ' + used + ' 笔';
 }
 
-export function bindView(surface, { drawing = false, locked = () => false } = {}) {
+export function readHistory() {
+  return JSON.parse(byId('committed').content.textContent).map(({ round, ...s }) =>
+    ({ ...s, turn_no: round }));
+}
+
+function sampleSource(surface) {
+  const live = byId('live-preview');
+  return live && !live.hidden ? live : surface;
+}
+
+export function bindView(surface, { drawing = false, locked = () => false, selecting = () => false, hit } = {}) {
   const view = surface.closest('.viewport'), paper = view.querySelector('.paper');
   const width = +view.dataset.w, height = +view.dataset.h;
   const pan = byId('pan'), guide = byId('guide'), grid = byId('grid');
@@ -75,7 +81,7 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
   const cursor = () => { if (drawing) surface.style.cursor = panning() ? 'grab' : 'crosshair'; };
   pan.onclick = () => { pan.ariaPressed = String(pan.ariaPressed !== 'true'); cursor(); };
   window.addEventListener('keydown', e => {
-    if (e.code !== 'Space' || e.target.closest('textarea,input[type=text]') ||
+    if (e.code !== 'Space' || e.target.closest('textarea,input') ||
         (!view.matches(':hover') && e.target.closest('input,button,select,summary,a'))) return;
     e.preventDefault();
     space = true;
@@ -83,6 +89,7 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
   });
   window.addEventListener('keyup', e => { if (e.code === 'Space') { space = false; cursor(); } });
   view.addEventListener('pointerdown', e => {
+    if (e.button === 0 && !panning() && selecting()) return;
     if (e.button !== 1 && !(e.button === 0 && (!drawing || panning() || e.target !== surface))) return;
     e.preventDefault();
     e.stopPropagation();
@@ -92,6 +99,47 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
     view.classList.add('moving');
     byId('tip').hidden = true;
   }, true);
+  const lens = byId('lens'), jump = byId('jump');
+  const glass = document.createElement('canvas'), hint = document.createElement('small');
+  const marker = document.createElement('i');
+  glass.width = glass.height = 288;
+  glass.id = 'detail-lens';
+  hint.id = 'hover-note';
+  marker.id = 'coordinate-mark';
+  hint.hidden = glass.hidden = marker.hidden = true;
+  view.append(glass, hint);
+  paper.append(marker);
+  lens.onclick = () => {
+    lens.ariaPressed = String(lens.ariaPressed !== 'true');
+    glass.hidden = true;
+  };
+  let markTimer;
+  byId('jump-go').onclick = () => {
+    const a = byId('jump-x').valueAsNumber, b = byId('jump-y').valueAsNumber;
+    if (!(a >= 0 && b >= 0 && a <= width && b <= height)) {
+      byId('jump-message').textContent = '坐标需要在画纸内。';
+      return;
+    }
+    byId('jump-message').textContent = '';
+    jump.open = false;
+    fit(Math.max(2.5, scale / fitScale()), a / width, b / height);
+    Object.assign(marker.style, { left:a/width*100+'%', top:b/height*100+'%' });
+    marker.hidden = false;
+    clearTimeout(markTimer);
+    markTimer = setTimeout(()=>{ marker.hidden=true; }, 2000);
+  };
+  jump.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.tagName === 'INPUT') {
+      e.preventDefault();
+      byId('jump-go').click();
+    }
+  });
+  document.addEventListener('pointerdown',e => { if (!jump.contains(e.target)) jump.open = false; });
+  let frame;
+  function hideDetails() {
+    if (frame) cancelAnimationFrame(frame);
+    hint.hidden = glass.hidden = true;
+  }
   view.addEventListener('pointermove', e => {
     if (drag?.id === e.pointerId) {
       x = e.clientX - drag.dx;
@@ -99,9 +147,29 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
       render();
     }
     const [a,b] = mapPoint(e, paper.getBoundingClientRect(), { width, height });
-    byId('coord').textContent = a >= 0 && b >= 0 && a <= width && b <= height ? `${Math.round(a)}, ${Math.round(b)}` : '';
+    const inside = a >= 0 && b >= 0 && a <= width && b <= height;
+    byId('coord').textContent = inside ? Math.round(a) + ', ' + Math.round(b) : '';
+    if (!inside || drag || locked()) return hideDetails();
+    if (frame) cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const ink = hit?.([a,b]);
+      hint.hidden = !ink;
+      if (ink) hint.textContent = '#' + ink.seq + ' · ' + (ink.author === 'human' ? '先生' : '小龙') +
+        ' · 第 ' + ink.turn_no + ' 轮 · ' + (ink.noStroke ? '填色' : ink.color + ' / ' + ink.width + ' px');
+      glass.hidden = lens.ariaPressed !== 'true';
+      if (!glass.hidden) {
+        glass.style.left = e.clientX - view.getBoundingClientRect().left < view.clientWidth / 2
+          ? Math.max(4, view.clientWidth-160)+'px' : '14px';
+        const ctx = glass.getContext('2d'), span = 48 / scale;
+        ctx.fillStyle = '#eae9e4';
+        ctx.fillRect(0,0,288,288);
+        ctx.drawImage(sampleSource(surface), a-span/2, b-span/2, span, span, 0,0,288,288);
+        ctx.strokeStyle = '#5932cc';
+        ctx.strokeRect(140,140,8,8);
+      }
+    });
   });
-  view.addEventListener('pointerleave', () => { byId('coord').textContent = ''; });
+  view.addEventListener('pointerleave', () => { byId('coord').textContent = ''; hideDetails(); });
   function release() {
     drag = null;
     view.classList.remove('moving');
@@ -109,17 +177,18 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
   for (const type of ['pointerup','pointercancel','lostpointercapture'])
     view.addEventListener(type, e => { if (drag?.id === e.pointerId) release(); });
   window.addEventListener('blur', () => { release(); space = false; cursor(); });
-  // Round-trip view state only with this private form. Never put it, or the
-  // drawing commands, into browser storage or the URL.
   const saved = viewport?.value.split(',').map(Number);
   if (saved?.length === 3 && saved.every(Number.isFinite) && saved.slice(1).every(n => n >= 0 && n <= 1))
     fit(...saved);
   else fit(Number(view.dataset.zoom));
   let previous = [view.clientWidth, view.clientHeight];
   new ResizeObserver(() => {
+    if (view.clientWidth <= 16 || view.clientHeight <= 16) return;
     if (previous[0] !== view.clientWidth || previous[1] !== view.clientHeight) {
+      const cx = (previous[0]/2-x)/(width*scale), cy = (previous[1]/2-y)/(height*scale);
+      const factor = scale / Math.min((previous[0]-16)/width, (previous[1]-16)/height);
       previous = [view.clientWidth, view.clientHeight];
-      fit();
+      fit(factor,cx,cy);
     }
   }).observe(view);
   return { panning, pen() { pan.ariaPressed = 'false'; cursor(); } };
@@ -206,7 +275,7 @@ export function bindPalette(surface) {
       const sample = document.createElement('canvas');
       sample.width = sample.height = 1;
       const ctx = sample.getContext('2d');
-      ctx.drawImage(surface, Math.floor(a), Math.floor(b), 1, 1, 0, 0, 1, 1);
+      ctx.drawImage(sampleSource(surface), Math.floor(a), Math.floor(b), 1, 1, 0, 0, 1, 1);
       choose(parseColor([...ctx.getImageData(0,0,1,1).data].slice(0,3).join(',')));
     }, { capture: true, signal: ac.signal });
   };
@@ -218,45 +287,11 @@ export function bindPalette(surface) {
   };
 }
 
-function bindEditor(form) {
-  const image = byId('sheet-image');
-  bindView(image);
-  bindPalette(image);
-  const area = form.elements.dsl, undo = byId('remove-last'), redo = byId('redo-last');
-  const removed = [];
-  const style = () => [form.elements.color.value, form.elements.width.value, form.elements.opacity.value].join('/');
-  const before = { text: area.defaultValue, style: style() };
-  function refresh() {
-    const value = area.value.trim();
-    const used = value ? value.split(/\n\s*\n/).length : 0;
-    counter(used);
-    undo.disabled = !used;
-    redo.disabled = !removed.length;
-    const changed = area.value !== before.text || style() !== before.style;
-    for (const action of form.querySelectorAll('button[name=action]')) action.disabled = changed;
-    const note = byId('draft-notice');
-    if (note) note.textContent = changed ? '内容已变更。画面仍是上次试画，请重新试画。' : '私密试画，仅本次会话可见。改笔后请重新试画。';
-  }
-  area.addEventListener('input', () => { removed.length = 0; });
-  form.addEventListener('input', refresh);
-  form.addEventListener('change', refresh);
-  undo.onclick = () => {
-    const raw = area.value;
-    const parts = raw.trimEnd().split(/\n\s*\n/);
-    const start = parts.length === 1 ? 0 : raw.trimEnd().length - parts.at(-1).length;
-    const keep = raw.slice(0, start).trimEnd();
-    removed.push(raw.slice(keep.length));
-    area.value = keep;
-    refresh();
-  };
-  redo.onclick = () => { area.value += removed.pop(); refresh(); };
-  byId('expand').onclick = e => {
-    if (area.value && !confirm('扩纸会离开本轮编辑，当前指令不会带到新纸。确定继续？')) e.preventDefault();
-  };
-  refresh();
-}
-
 if (typeof document !== 'undefined') {
-  const form = document.getElementById('turn-editor');
-  if (form) bindEditor(form);
+  const form = byId('turn-editor');
+  if (form) import('./editor.js').then(({bindEditor}) =>
+    bindEditor(form, {bindView, bindPalette, counter, readHistory})).catch(error => {
+    byId('preview-status').textContent = '实时预览未启动。请保留指令并使用私密试画。';
+    console.error(error);
+  });
 }

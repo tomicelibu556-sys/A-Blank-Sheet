@@ -1,3 +1,4 @@
+import { appendTurn, resolveScene } from './assets/scene.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -59,6 +60,19 @@ const paperSchema = `
   ) STRICT;
   PRAGMA user_version=2;
 `;
+const albumSchema = `
+  CREATE TABLE notes (
+    sheet_id TEXT NOT NULL REFERENCES sheets(id), id TEXT NOT NULL,
+    author TEXT NOT NULL CHECK(author IN ('human','xiaolong')), text TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL,
+    PRIMARY KEY(sheet_id,id)
+  ) STRICT;
+  CREATE TABLE covers (
+    sheet_id TEXT PRIMARY KEY REFERENCES sheets(id), hidden INTEGER NOT NULL CHECK(hidden IN (0,1)),
+    version INTEGER NOT NULL
+  ) STRICT;
+  PRAGMA user_version=3;
+`;
 const selectSheet = `SELECT sheets.*, COALESCE(p.width, ${CANVAS.width}) AS width,
   COALESCE(p.height, ${CANVAS.height}) AS height FROM sheets
   LEFT JOIN paper_sizes p ON p.sheet_id = sheets.id AND p.after_seq = (
@@ -68,7 +82,7 @@ const originalPaper = { ...CANVAS, offset_x: 0, offset_y: 0 };
 // Keep the original (even sub-pixel) path coordinates. A translated viewport
 // preserves curve rasterization and clips caps exactly at the old paper edge.
 function placeStroke(s, paper, latest) {
-  if (paper === latest || (!s.points && !s.commands)) return s;
+  if (paper === latest || (!s.points && !s.commands && !s.patch)) return s;
   const x = latest.offset_x - paper.offset_x, y = latest.offset_y - paper.offset_y;
   s.clip = { x, y, width: paper.width, height: paper.height };
   return s;
@@ -89,6 +103,7 @@ export function openStore({ filePath }) {
   if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
   const db = new DatabaseSync(filePath);
   function transaction(fn, write = true) {
+    if (!write && db.isTransaction) return fn();
     db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
     try {
       const value = fn();
@@ -105,9 +120,10 @@ export function openStore({ filePath }) {
       const { user_version } = db.prepare('PRAGMA user_version').get();
       if (user_version === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get())
         db.exec(schema);
-      else if (user_version !== 1 && user_version !== 2)
+      else if (![1,2,3].includes(user_version))
         throw new StoreError(500, 'DB_VERSION', '数据库版本不匹配。');
       if (user_version < 2) db.exec(paperSchema);
+      if (user_version < 3) db.exec(albumSchema);
     });
   } catch (error) {
     db.close();
@@ -123,6 +139,48 @@ export function openStore({ filePath }) {
   function listSheets() {
     return db.prepare(selectSheet + ' ORDER BY status, updated_at DESC, sheet_no DESC')
       .all().map(row => ({ ...row }));
+  }
+
+  // Notes and cover preferences have their own revisions. They never take a
+  // turn, alter a drawing's revision, or invalidate a private preview.
+  function album() {
+    const settings = new Map(db.prepare('SELECT * FROM covers').all().map(s => [s.sheet_id, s]));
+    return listSheets().map(s => ({ ...s, hidden: !!settings.get(s.id)?.hidden,
+      cover_version: settings.get(s.id)?.version ?? 0 }));
+  }
+
+  function setCover({ sheet_id: id, version, hidden }) {
+    if (typeof hidden !== 'boolean' || !Number.isSafeInteger(version) || version < 0) invalid('封面设置无效。');
+    transaction(() => {
+      getSheet(id);
+      const old = db.prepare('SELECT * FROM covers WHERE sheet_id=?').get(id);
+      if (old?.version === version + 1 && !!old.hidden === hidden) return;
+      if ((old?.version ?? 0) !== version) conflict('STALE_COVER', '封面设置已有变化，请重新打开画册。');
+      db.prepare(`INSERT INTO covers VALUES(?,?,?) ON CONFLICT(sheet_id) DO UPDATE
+        SET hidden=excluded.hidden, version=excluded.version`).run(id, Number(hidden), version + 1);
+    });
+  }
+
+  function notes(id) {
+    getSheet(id);
+    return db.prepare('SELECT * FROM notes WHERE sheet_id=? ORDER BY created_at DESC,rowid DESC').all(id);
+  }
+
+  function saveNote({ sheet_id: id, note_id, author, version, text, now }) {
+    if (!AUTHORS.includes(author) || !isOperationId(note_id) || !Number.isSafeInteger(version) || version < 0 ||
+        typeof text !== 'string' || !text.isWellFormed() || text.includes('\0') || !text.trim() ||
+        [...text].length > 4000) invalid('便签需填写 1–4000 个字。');
+    return transaction(() => {
+      getSheet(id);
+      const at = timestamp(now);
+      const old = db.prepare('SELECT * FROM notes WHERE sheet_id=? AND id=?').get(id, note_id);
+      if (old && old.author !== author) throw new StoreError(403, 'NOT_AUTHOR', '只能修改自己写的便签。');
+      if (old?.version === version + 1 && old.text === text) return;
+      if ((old?.version ?? 0) !== version) conflict('STALE_NOTE', '便签已有修改。请保留本页文字，重新打开便签后再编辑。');
+      if (old) db.prepare('UPDATE notes SET text=?, updated_at=?, version=version+1 WHERE sheet_id=? AND id=?')
+        .run(text, at, id, note_id);
+      else db.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,1)').run(id, note_id, author, text, at, at);
+    });
   }
 
   function getFrame(id, strokeSeq) {
@@ -152,11 +210,11 @@ export function openStore({ filePath }) {
   }
 
   // The clock is deliberately outside the fingerprint. Retries receive the original snapshot.
-  function mutate(id, op, payload, now, write, retryPayload) {
+  function mutate(id, op, payload, now, write) {
     if (!isOperationId(op)) invalid('操作编号无效。');
     // Validate and serialize large strokes before locking. A malformed retry can
     // never match an accepted request, but its existing receipt still takes priority.
-    const candidate = payload instanceof StoreError ? retryPayload : payload;
+    const candidate = payload instanceof StoreError ? null : payload;
     const hash = !candidate ? null : createHash('sha256').update(JSON.stringify(candidate)).digest('hex');
     return transaction(() => {
       const previous = id === null
@@ -222,33 +280,17 @@ export function openStore({ filePath }) {
   // Run after structural validation, both for private preview and under the
   // commit lock. The author is taken from the turn, never from a client stroke.
   function validateEdits(id, author, strokes) {
-    if (!strokes.some(s => s.kind === 'delete' || s.kind === 'restore')) return;
-    const mine = new Map(), inactive = new Set();
-    function remember(seq, s) {
-      mine.set(seq, s);
-      if (s.kind === 'delete') inactive.add(s.target);
-      if (s.kind === 'restore') {
-        inactive.add(s.target);
-        const effect = mine.get(s.target);
-        if (effect.kind === 'delete') inactive.delete(effect.target);
-      }
-    }
-    const last = getSheet(id).stroke_count;
-    const history = db.prepare(`SELECT seq, json_extract(ink,'$.kind') AS kind,
-      json_extract(ink,'$.erase') AS erase, json_extract(ink,'$.target') AS target
-      FROM strokes JOIN turns USING(sheet_id,turn_no)
-      WHERE sheet_id=? AND author=? AND seq<=? ORDER BY seq`);
-    for (const s of history.iterate(id, author, last)) remember(s.seq, s);
-    for (const [i, s] of strokes.entries()) {
-      if (s.kind === 'delete' || s.kind === 'restore') {
-        const target = mine.get(s.target);
-        const valid = target && !inactive.has(s.target) && (s.kind === 'delete'
-          ? !target.erase && ['vector', 'freehand'].includes(target.kind)
-          : target.erase || target.kind === 'delete');
-        if (!valid) throw new StoreError(422, 'INVALID_TARGET', `第 ${i + 1} 笔 · ` +
-          (s.kind === 'delete' ? '只能删除自己尚未删除的笔迹。' : '只能恢复自己尚未撤销的擦除或删除。'));
-      }
-      remember(last + i + 1, s);
+    if (!strokes.length) return;
+    const frame = getFrame(id);
+    const previous = frame.strokes.length;
+    try {
+      resolveScene(appendTurn(frame.strokes, strokes, author), frame.sheet);
+    } catch (error) {
+      if (!Number.isSafeInteger(error.seq) || error.seq <= previous) throw error;
+      const no = error.seq - previous;
+      const issue = new StoreError(422, 'INVALID_TARGET', `第 ${no} 笔 · ${error.message}`);
+      issue.stroke_no = no;
+      throw issue;
     }
   }
 
@@ -266,14 +308,6 @@ export function openStore({ filePath }) {
         : validateVectorStrokes(strokes, undefined, canvas);
       if (!parsed.ok) error = new StoreError(422, parsed.error.code, parsed.error.message);
       else strokes = parsed.strokes;
-    }
-    // v1 limited samples but not freehand stroke count. Recreate only the
-    // fingerprint of an oversized v1 retry. It can never enter the write path.
-    let retryPayload;
-    if (author === 'human' && error?.code === 'STROKE_COUNT' && strokes.length <= LIMITS.HUMAN_POINTS_PER_TURN &&
-        strokes.every(s => s?.kind === 'freehand' && s.erase === undefined && s.opacity === undefined)) {
-      retryPayload = { action, author, expected_revision, strokes: strokes.map(({kind,color,width,start_ms,points}) =>
-        ({kind,color,width,start_ms,points})) };
     }
     const inks = error ? [] : strokes.map(s => JSON.stringify(s));
     return mutate(id, op_id, error ?? { action, author, expected_revision, strokes }, now, at => {
@@ -293,9 +327,10 @@ export function openStore({ filePath }) {
         current_turn=?,updated_at=?,finished_at=? WHERE id=?`)
         .run(turn, seq, finished ? 'finished' : 'active', finished ? null : next, at, finished ? at : null, id);
       return getSheet(id);
-    }, retryPayload);
+    });
   }
 
   return { createSheet, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,
+    album, setCover, notes, saveNote,
     applyOperation, close: () => db.close() };
 }

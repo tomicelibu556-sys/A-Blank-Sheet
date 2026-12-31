@@ -70,12 +70,12 @@ test('PNG 由独立白纸和全部原笔迹组成', t => {
   assert.ok(clicked);
 });
 
-function drawFixture(t) {
+function drawFixture(t, tools = {}, extra = {}) {
   const handlers = {}, controls = {}, requests = [];
   const ctx = recording();
   let captured;
   const canvas = {
-    dataset:{sheetId:'test',revision:'0',opId:'first',csrf:'old',turnLimit:'50000',strokeLimit:'20000'},
+    dataset:{sheetId:'test',revision:'0',opId:'first',csrf:'old',turnLimit:'50000',...extra},
     getContext:()=>ctx, getBoundingClientRect:()=>({left:0,top:0,width:1000,height:700}),
     addEventListener:(name,fn)=>handlers[name]=fn, setPointerCapture:id=>captured=id,
     hasPointerCapture:id=>captured===id, releasePointerCapture:()=>captured=null,
@@ -95,9 +95,9 @@ function drawFixture(t) {
     requests.push(JSON.parse(options.body));
     return {status:403,json:async()=>({code:'CSRF_EXPIRED',csrf:'fresh'})};
   };
-  bindDraw(canvas);
+  const draw = bindDraw(canvas, [], tools);
   const e = {button:0,pointerId:1,clientX:5,clientY:5,timeStamp:2};
-  return {handlers,controls,requests,ctx,e,get captured(){return captured;}};
+  return {handlers,controls,requests,ctx,e,draw,canvas,get captured(){return captured;}};
 }
 
 test('仅结画原页确认，取消后画布不重绘，继续画并提交全部采样', async t => {
@@ -270,19 +270,82 @@ test('交错顺序、早先的两次橡皮、晚于橡皮的新笔和恢复共�
   assert.deepEqual(plan(f),[[[1],[5]],[[2,6],[]]]);
 });
 
-test('先生实际可用 64 笔，撤销重做不丢笔，清空后可恢复',async t=>{
+test('先生可超过 64 笔，撤销重做不丢笔，清空后可恢复',async t=>{
   const {handlers,controls,requests,e}=drawFixture(t);
   for(let i=0;i<65;i++) {
     handlers.pointerdown({...e,timeStamp:i});
     handlers.pointerup({...e,timeStamp:i,type:'pointerup'});
   }
-  assert.match(controls['draw-status'].textContent,/已满/);
+  assert.equal(controls['draw-status'].textContent,'');
   controls['draw-undo'].onclick();
   controls['draw-redo'].onclick();
   await controls['draw-submit'].onclick();
-  assert.equal(requests[0].strokes.length,64);
+  assert.equal(requests[0].strokes.length,65);
   controls['draw-clear'].onclick();
-  for (let i=0;i<64;i++) controls['draw-redo'].onclick();
+  for (let i=0;i<65;i++) controls['draw-redo'].onclick();
   await controls['draw-submit'].onclick();
   assert.deepEqual(requests[1].strokes,requests[0].strokes);
+});
+
+test('单笔可超旧采样限制，整轮采样和 JSON 字节在本地检查', async t=>{
+  const {handlers,controls,requests,e,draw} = drawFixture(t,{}, {turnLimit:'20002',byteLimit:'90'});
+  handlers.pointerdown(e);
+  handlers.pointerup({...e, type:'pointerup', getCoalescedEvents:()=>Array(20005).fill({...e,clientX:6})});
+  assert.equal(draw.scene()[0].points.length,20002);
+  assert.match(controls['draw-status'].textContent,/采样上限/);
+  assert.throws(()=>draw.apply({kind:'edit',targets:[1],patch:{points:[[1,2]]}}),/采样/);
+  await controls['draw-submit'].onclick();
+  assert.equal(requests.length,0);
+  assert.match(controls['draw-status'].textContent,/过大/);
+  assert.equal(draw.scene()[0].points.length,20002);
+});
+
+test('成组复制为一步，错误或越界变换不写入，锁定图层受保护', t=>{
+  const {handlers,controls,e,draw} = drawFixture(t);
+  for (let i=0;i<2;i++) {
+    handlers.pointerdown({...e,timeStamp:i});
+    handlers.pointerup({...e,timeStamp:i,type:'pointerup'});
+  }
+  const copy = [1,2].map(target=>({kind:'copy',targets:[target],patch:{dx:20,group:'副本'}}));
+  assert.ok(draw.apply(copy));
+  assert.equal(draw.scene().length,4);
+  controls['draw-undo'].onclick();
+  assert.equal(draw.scene().length,2);
+  controls['draw-redo'].onclick();
+  assert.equal(draw.scene().length,4);
+  assert.throws(()=>draw.apply({kind:'edit',targets:[3,4],patch:{dx:-50}}),/纸面/);
+  assert.equal(draw.scene().length,4);
+  draw.apply({kind:'layer',layer:'月亮',op:'new'});
+  draw.apply({kind:'edit',targets:[3,4],patch:{layer:'月亮'}});
+  draw.apply({kind:'layer',layer:'月亮',op:'locked',value:true});
+  assert.throws(()=>draw.apply({kind:'delete',target:4}),/解锁/);
+  assert.equal(draw.scene().length,7);
+});
+
+test('刷新恢复同一标签草稿、重做及计时，失败后保留，交棒成功才清除',async t=>{
+  let stored, next;
+  const draft = {load:()=>structuredClone(stored), save:v=>{stored=structuredClone(v);return true;},
+    clear:()=>{stored=undefined;}};
+  const {handlers,controls,e,canvas} = drawFixture(t,{draft});
+  handlers.pointerdown({...e,timeStamp:3000});
+  handlers.pointerup({...e,timeStamp:3580,type:'pointerup',clientX:40});
+  handlers.pointerdown({...e,timeStamp:3600});
+  handlers.pointerup({...e,timeStamp:3750,type:'pointerup',clientX:80});
+  controls['draw-undo'].onclick();
+  await controls['draw-submit'].onclick();
+  assert.equal(stored.steps.length,1);
+  const restored = bindDraw(canvas,[],{draft});
+  assert.match(controls['draw-status'].textContent,/已恢复/);
+  controls['draw-redo'].onclick();
+  handlers.pointerdown(e);
+  handlers.pointerup({...e,timeStamp:20,type:'pointerup',clientX:110});
+  assert.deepEqual(restored.scene().map(s=>s.start_ms),[0,600,750]);
+  assert.equal(restored.scene().at(-1).points.at(-1)[2],18);
+  assert.equal(stored.steps.length,3);
+  globalThis.fetch = async ()=>({ok:true,json:async()=>({location:'/next'})});
+  globalThis.location = {assign:path=>{next=path;}};
+  t.after(()=>{delete globalThis.location;});
+  await controls['draw-submit'].onclick();
+  assert.equal(next,'/next');
+  assert.equal(stored,undefined);
 });

@@ -1,0 +1,197 @@
+import { paintLayers } from './scene.js';
+
+function fillStyle(ctx, { type, coords, colors }) {
+  if (type === 'solid') return colors[0];
+  const [x,y,r] = coords;
+  const gradient = type === 'linear' ? ctx.createLinearGradient(...coords)
+    : ctx.createRadialGradient(x,y,0,x,y,r);
+  colors.forEach((color,i) => gradient.addColorStop(i / (colors.length - 1), color));
+  return gradient;
+}
+
+export function paintStroke(ctx, stroke) {
+  if (stroke.clip) {
+    const { x, y, width, height } = stroke.clip;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, width, height);
+    ctx.clip();
+    ctx.translate(x, y);
+  }
+  ctx.beginPath();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = stroke.cap ?? 'round';
+  ctx.lineWidth = stroke.width;
+  ctx.strokeStyle = ctx.fillStyle = stroke.erase ? '#000' : stroke.color;
+  ctx.globalAlpha = stroke.opacity ?? 1;
+  if (stroke.erase) ctx.globalCompositeOperation = 'destination-out';
+  if (stroke.blur) ctx.filter = `blur(${stroke.blur}px)`;
+  if (stroke.points?.length === 1 || stroke.commands?.length === 1) {
+    const [x, y] = stroke.points?.[0] ?? stroke.commands[0].slice(1);
+    const radius = stroke.width / 2;
+    if (stroke.cap === 'square') ctx.rect(x-radius, y-radius, stroke.width, stroke.width);
+    else ctx.arc(x, y, radius, 0, 2 * Math.PI);
+    if (stroke.noStroke && stroke.fill) {
+      ctx.globalAlpha = stroke.fill.opacity;
+      ctx.fillStyle = fillStyle(ctx, stroke.fill);
+    }
+    ctx.fill();
+  } else {
+    if (stroke.kind === 'freehand') {
+      const [[x, y]] = stroke.points;
+      ctx.moveTo(x, y);
+      for (let i = 1; i < stroke.points.length; i++) {
+        const p = stroke.points[i];
+        ctx.lineTo(p[0], p[1]);
+      }
+    } else {
+      for (const [op, ...args] of stroke.commands) {
+        if (op === 'M') ctx.moveTo(...args);
+        else if (op === 'L') ctx.lineTo(...args);
+        else ctx.quadraticCurveTo(...args);
+      }
+    }
+    if (stroke.closed || stroke.fill) ctx.closePath();
+    if (stroke.fill) {
+      ctx.globalAlpha = stroke.fill.opacity;
+      ctx.fillStyle = fillStyle(ctx, stroke.fill);
+      ctx.fill();
+      ctx.globalAlpha = stroke.opacity ?? 1;
+    }
+    if (!stroke.noStroke) ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  if (stroke.blur) ctx.filter = 'none';
+  if (stroke.erase) ctx.globalCompositeOperation = 'source-over';
+  if (stroke.clip) ctx.restore();
+}
+
+export function newPaper({ width = 1000, height = 700 } = {}) {
+  const paper = document.createElement('canvas');
+  paper.width = width;
+  paper.height = height;
+  return paper;
+}
+
+function clear(ctx, { width = 1000, height = 700 } = {}) {
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, width, height);
+}
+
+export function whitePaper(size) {
+  const paper = newPaper(size);
+  clear(paper.getContext('2d'), paper);
+  return paper;
+}
+
+// Build an independent alpha mask just as SVG does. Cutting directly into
+// translucent paint can give its antialiased edges different coverage.
+let layer, group;
+const masks = [];
+function buffer(canvas, size) {
+  return canvas && canvas.width === size.width && canvas.height === size.height ? canvas : newPaper(size);
+}
+
+function alphaMask(head, size, cursors) {
+  const author = head.stroke.author;
+  const previous = cursors?.get(author);
+  const index = previous?.index ?? cursors?.size ?? 0;
+  const mask = masks[index] = buffer(masks[index],size);
+  const ctx = mask.getContext('2d');
+  if (!previous) clear(ctx, size);
+  for (let e = head; e !== previous?.head; e = e.next) paintStroke(ctx, e.stroke);
+  cursors?.set(author,{ head, index });
+  return mask;
+}
+
+// Bounds include control points, square caps and the soft-edge halo. Avoid
+// clearing and copying a whole large sheet for every small masked stroke.
+function runBounds(strokes, size) {
+  let left = size.width, top = size.height, right = 0, bottom = 0;
+  for (const s of strokes) {
+    const dx = s.clip?.x ?? 0, dy = s.clip?.y ?? 0;
+    const margin = s.width + (s.blur ?? 0) * 4 + 2;
+    const add = (x,y) => {
+      left = Math.min(left, x+dx-margin);
+      top = Math.min(top, y+dy-margin);
+      right = Math.max(right, x+dx+margin);
+      bottom = Math.max(bottom, y+dy+margin);
+    };
+    if (s.points) for (const [x,y] of s.points) add(x,y);
+    else for (const [op,x,y,u,v] of s.commands) {
+      add(x,y);
+      if (op === 'Q') add(u,v);
+    }
+  }
+  const x = Math.max(0, Math.floor(left)), y = Math.max(0, Math.floor(top));
+  return [x,y,Math.min(size.width,Math.ceil(right))-x,Math.min(size.height,Math.ceil(bottom))-y];
+}
+
+function drawRuns(ctx, runs, size, reverse) {
+  // Walking backwards, each mask only adds earlier cuts to the previous
+  // mask by that artist. This avoids drawing the same eraser O(n) times.
+  const cursors = reverse ? new Map() : null;
+  for (let i=0; i<runs.length; i++) {
+    const run = runs[reverse ? runs.length-1-i : i];
+    if (!run.mask && (!reverse || i === 0)) {
+      for (const s of run.strokes) paintStroke(ctx, s);
+      continue;
+    }
+    layer = buffer(layer,size);
+    const tmp = layer.getContext('2d');
+    const rect = reverse ? runBounds(run.strokes,size) : [0,0,size.width,size.height];
+    tmp.clearRect(...rect);
+    for (const s of run.strokes) paintStroke(tmp, s);
+    if (run.mask) {
+      const mask = alphaMask(run.mask,size,cursors);
+      if (reverse) {
+        tmp.save();
+        tmp.beginPath();
+        tmp.rect(...rect);
+        tmp.clip();
+      }
+      tmp.globalCompositeOperation = 'destination-in';
+      tmp.drawImage(mask, ...rect, ...rect);
+      if (reverse) tmp.restore();
+      else tmp.globalCompositeOperation = 'source-over';
+    }
+    if (reverse) ctx.globalCompositeOperation = 'destination-over';
+    ctx.drawImage(layer, ...rect, ...rect);
+  }
+  if (reverse) ctx.globalCompositeOperation = 'source-over';
+}
+
+export function paintScene(ctx, strokes, size = ctx.canvas) {
+  clear(ctx, size);
+  const layers = paintLayers(strokes);
+  for (const { runs, opacity } of layers) {
+    if (!runs.length) continue;
+    // Small scenes need no extra compositing buffer for the reverse pass.
+    const reverse = runs.length > 8 && runs.some(r=>r.mask);
+    if (opacity === 1 && !reverse) {
+      drawRuns(ctx, runs, size);
+      continue;
+    }
+    // Opacity applies once to the flattened layer, including overlaps.
+    group = buffer(group,size);
+    const dst = group.getContext('2d');
+    dst.clearRect(0, 0, size.width, size.height);
+    drawRuns(dst, runs, size, reverse);
+    ctx.globalAlpha = opacity;
+    ctx.drawImage(group, 0, 0);
+    ctx.globalAlpha = 1;
+  }
+  // Replay can draw new ink on the top opaque layer without recomposing
+  // earlier layers. Keep only the metadata, not the resolved geometry.
+  const { name, author, opacity } = layers.at(-1);
+  return { name, author, opacity };
+}
+
+export function savePng(strokes, size) {
+  const paper = newPaper(size);
+  paintScene(paper.getContext('2d'), strokes, paper);
+  const link = document.createElement('a');
+  link.download = 'A-Blank-Sheet.png';
+  link.href = paper.toDataURL('image/png');
+  link.click();
+}

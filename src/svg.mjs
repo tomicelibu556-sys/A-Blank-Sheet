@@ -1,5 +1,5 @@
-import { CANVAS, LIMITS, isSize, isStyle } from './protocol.mjs';
-import { paintingRuns } from './assets/scene.js';
+import { CANVAS, LIMITS, inRange, isSize, isStyle } from './protocol.mjs';
+import { paintLayers } from './assets/scene.js';
 
 function wrap(sheet, body) {
   if (!isSize(sheet)) throw new TypeError('无效纸张');
@@ -7,21 +7,53 @@ function wrap(sheet, body) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${body}</svg>`;
 }
 
-function ink(s) {
-  if (s.erase ? !Number.isInteger(s.width) || s.width < 1 || s.width > LIMITS.ERASER_MAX : !isStyle(s))
-    throw new TypeError('无效画笔');
+function pigment(fill, definitions) {
+  const { type, coords:[x,y,u,v], colors } = fill;
+  if (type === 'solid') return colors[0];
+  const tag = type === 'linear' ? 'linearGradient' : 'radialGradient';
+  const bounds = type === 'linear' ? `x1="${x}" y1="${y}" x2="${u}" y2="${v}"`
+    : `cx="${x}" cy="${y}" r="${u}"`;
+  const id = 'g' + definitions.length;
+  const stops = colors.map((c,i) => `<stop offset="${i / (colors.length-1)}" stop-color="${c}"/>`);
+  definitions.push(`<${tag} id="${id}" gradientUnits="userSpaceOnUse" ${bounds}>${stops.join('')}</${tag}>`);
+  return `url(#${id})`;
+}
+
+function ink(s, definitions, sheet) {
+  if (s.erase ? !inRange(s.width, 1, LIMITS.ERASER_MAX) : !isStyle(s)) throw new TypeError('无效画笔');
   const color = s.erase ? '#000000' : s.color;
+  const style = !s.erase && s.fill;
+  const cap = s.erase ? 'round' : s.cap ?? 'round';
+  const fill = style ? pigment(style,definitions) : 'none';
   const opacity = s.erase || s.opacity === undefined ? '' : ` opacity="${s.opacity}"`;
+  let effect = '';
+  if (!s.erase && s.blur) {
+    const { width, height } = s.clip ?? sheet;
+    const id = 'b' + definitions.length;
+    definitions.push(`<filter id="${id}" filterUnits="userSpaceOnUse" x="0" y="0" width="${width}" height="${height}" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="${s.blur}"/></filter>`);
+    effect = ` filter="url(#${id})"`;
+  }
   if (s.points?.length === 1 || s.commands?.length === 1) {
     const [x, y] = s.points?.[0] ?? s.commands[0].slice(1);
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('无效墨点');
-    return `<circle cx="${x}" cy="${y}" r="${s.width / 2}" fill="${color}"${opacity}/>`;
+    const r = s.width / 2;
+    const attr = s.noStroke && style ? `fill="${fill}" opacity="${style.opacity}"` : `fill="${color}"${opacity}`;
+    return cap === 'square'
+      ? `<rect x="${x-r}" y="${y-r}" width="${s.width}" height="${s.width}" ${attr}${effect}/>`
+      : `<circle cx="${x}" cy="${y}" r="${r}" ${attr}${effect}/>`;
   }
   let d;
   if (s.kind === 'freehand') d = s.points.map(([x, y], i) => `${i ? 'L' : 'M'} ${x} ${y}`).join(' ');
   else if (s.kind === 'vector') d = s.commands.map(c => c.join(' ')).join(' ');
   if (!d || /[^MLQ0-9eE+.\- ]/.test(d)) throw new TypeError('无效路径');
-  return `<path d="${d}" fill="none" stroke="${color}" stroke-width="${s.width}" stroke-linecap="round" stroke-linejoin="round"${opacity}/>`;
+  if (s.closed || style) d += ' Z';
+  const line = `stroke="${color}" stroke-width="${s.width}" stroke-linecap="${cap}" stroke-linejoin="round"`;
+  if (style && !s.noStroke && !effect)
+    return `<path d="${d}" fill="${fill}" fill-opacity="${style.opacity}" ${line} stroke-opacity="${s.opacity ?? 1}"/>`;
+  const body = style ? `<path d="${d}" fill="${fill}" fill-opacity="${style.opacity}"${effect}/>` : '';
+  if (style && s.noStroke) return body;
+  // Separate passes preserve independent transparency and soft edges.
+  return body + `<path d="${d}" fill="none" ${line}${opacity}${effect}/>`;
 }
 
 function compose(strokes, sheet, background) {
@@ -29,7 +61,7 @@ function compose(strokes, sheet, background) {
   const rect = `<rect width="${width}" height="${height}" fill="#ffffff"/>`;
   const masks = new Map(), clips = new Map(), definitions = [], layers = [];
   function shape(s) {
-    if (!s.clip) return ink(s);
+    if (!s.clip) return ink(s, definitions, sheet);
     const { x, y, width, height } = s.clip;
     if (![x, y, width, height].every(Number.isSafeInteger)) throw new TypeError('无效边界');
     const key = [x, y, width, height].join(',');
@@ -38,28 +70,57 @@ function compose(strokes, sheet, background) {
       definitions.push(`<clipPath id="${id}"><rect x="${x}" y="${y}" width="${width}" height="${height}"/></clipPath>`);
       clips.set(key, id);
     }
-    return `<g clip-path="url(#${clips.get(key)})"><g transform="translate(${x} ${y})">${ink(s)}</g></g>`;
+    return `<g clip-path="url(#${clips.get(key)})"><g transform="translate(${x} ${y})">${ink(s, definitions, sheet)}</g></g>`;
   }
-  // Refer to each eraser path once, even if many later layers share it.
-  const cuts = new Map();
-  for (const run of paintingRuns(strokes)) {
-    const path = run.strokes.map(shape).join('');
-    if (!run.mask) { layers.push(path); continue; }
-    if (!masks.has(run.mask)) {
-      const uses = [];
-      for (let e = run.mask; e; e = e.next) {
-        if (!cuts.has(e)) {
-          const id = 'e' + cuts.size;
-          definitions.push(`<g id="${id}">${shape(e.stroke)}</g>`);
-          cuts.set(e, id);
-        }
-        uses.push(`<use href="#${cuts.get(e)}"/>`);
+  // Each mask is a suffix of one artist's erasers on one layer. Reuse
+  // balanced groups of 1, 2, 4, ... paths across overlapping masks, keeping
+  // reference depth logarithmic and avoiding a quadratic SVG document.
+  const suffixes = new Map();
+  let cutId = 0;
+  const use = id => `<use href="#${id}"/>`;
+  function cutGroup(body) {
+    const id = 'e' + cutId++;
+    definitions.push(`<g id="${id}">${body}</g>`);
+    return id;
+  }
+  function maskUses(head) {
+    const pending = [];
+    let p = head;
+    while (p && !suffixes.has(p)) {
+      pending.push(p);
+      p = p.next;
+    }
+    let tail = suffixes.get(p);
+    while (pending.length) {
+      const node = pending.pop();
+      let size = 1, id = cutGroup(shape(node.stroke));
+      while (tail?.size === size) {
+        id = cutGroup(use(id) + use(tail.id));
+        size *= 2;
+        tail = tail.next;
       }
+      tail = { id, size, next:tail };
+      suffixes.set(node,tail);
+    }
+    let refs = '';
+    for (let part = tail; part; part = part.next) refs += use(part.id);
+    return refs;
+  }
+  function renderRun(run) {
+    const path = run.strokes.map(shape).join('');
+    if (!run.mask) return path;
+    if (!masks.has(run.mask)) {
+      const uses = maskUses(run.mask);
       const id = 'm' + masks.size;
       masks.set(run.mask, id);
-      definitions.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${width}" height="${height}">${rect}${uses.join('')}</mask>`);
+      definitions.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${width}" height="${height}">${rect}${uses}</mask>`);
     }
-    layers.push(`<g mask="url(#${masks.get(run.mask)})">${path}</g>`);
+    return `<g mask="url(#${masks.get(run.mask)})">${path}</g>`;
+  }
+  for (const { runs, opacity } of paintLayers(strokes)) {
+    if (!inRange(opacity,0,1)) throw new TypeError('无效图层透明度');
+    const group = runs.map(renderRun).join('');
+    layers.push(opacity === 1 ? group : `<g opacity="${opacity}">${group}</g>`);
   }
   return wrap(sheet, (definitions.length ? `<defs>${definitions.join('')}</defs>` : '') +
     (background ? rect : '') + layers.join(''));

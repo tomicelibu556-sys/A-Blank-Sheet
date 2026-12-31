@@ -33,15 +33,12 @@ export const DEFAULT_STYLES = Object.freeze({
   xiaolong: Object.freeze({ color: named.get('淡紫'), width: 3 }),
 });
 export const LIMITS = Object.freeze({
-  VECTOR_STROKES_PER_TURN: 64,
-  VECTOR_SEGMENTS_PER_STROKE: 24,
   ERASER_MAX: 200,
-  DSL_LENGTH: 131072,
+  DSL_LENGTH: 2_000_000,
   // A UTF-16 code unit can occupy 9 bytes in a percent-encoded UTF-8 form.
-  FORM_BODY_BYTES: 1_200_000,
-  HUMAN_BODY_BYTES: 4194304,
-  HUMAN_POINTS_PER_STROKE: 20000,
-  HUMAN_POINTS_PER_TURN: 50000,
+  FORM_BODY_BYTES: 18_100_000,
+  HUMAN_BODY_BYTES: 16_777_216,
+  HUMAN_POINTS_PER_TURN: 400_000,
   DRAFT_TTL_MS: 1800000,
   MAX_DRAFTS: 256,
   TITLE_LENGTH: 40,
@@ -51,5 +48,22 @@ export const isOperationId = id => typeof id === 'string' &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
 export const isSheetId = isOperationId;
 export const isDraftId = id => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
-export const isStyle = style => hex(style?.color) && WIDTHS.includes(style.width)
-  && (style.opacity === undefined || (Number.isFinite(style.opacity) && style.opacity >= 0 && style.opacity <= 1));
+export const isName = value => typeof value === 'string' && /^[\p{L}\p{N}_-]{1,32}$/u.test(value);
+export const inRange = (n, min, max) => Number.isFinite(n) && n >= min && n <= max;
+export function isFill(fill) {
+  const { type, colors, opacity, coords } = fill ?? {};
+  if (!Array.isArray(colors) || !Array.isArray(coords) || !inRange(opacity, 0, 1)
+      || colors.length > 8 || coords.length > 4 || ![...colors].every(hex) || ![...coords].every(Number.isFinite))
+    return false;
+  if (type === 'solid') return colors.length === 1 && !coords.length;
+  if (!inRange(colors.length, 2, 8)) return false;
+  if (type === 'linear') return coords.length === 4 && (coords[0] !== coords[2] || coords[1] !== coords[3]);
+  return type === 'radial' && coords.length === 3 && coords[2] > 0 && coords[2] <= 8192;
+}
+export const isStyle = style => hex(style?.color) && inRange(style.width, 1, 200)
+  && (style.opacity === undefined || inRange(style.opacity, 0, 1))
+  && (style.cap === undefined || ['round','butt','square'].includes(style.cap))
+  && (style.blur === undefined || inRange(style.blur, 0, 48))
+  && (style.closed === undefined || typeof style.closed === 'boolean')
+  && (style.noStroke === undefined || typeof style.noStroke === 'boolean')
+  && (style.fill === undefined || isFill(style.fill));

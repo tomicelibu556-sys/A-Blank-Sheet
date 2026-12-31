@@ -1,6 +1,12 @@
-import { appendTurn, editState, isEdit, paintingRuns } from './scene.js';
-import { mapPoint, bindPalette, bindView, counter } from './controls.js';
+import { appendTurn, editState, resolveScene, paintLayers } from './scene.js';
+import { mapPoint, bindPalette, bindView, counter, readHistory } from './controls.js';
+import { newPaper, paintStroke, paintScene, savePng } from './paint.js';
+import { bindInspector, makeHitTest } from './inspector.js';
+import { tabDraft } from './drafts.js';
+import { validateHumanStrokes } from '../dsl.mjs';
+import { CANVAS, LIMITS, isOperationId, inRange } from '../protocol.mjs';
 
+export { paintStroke, paintScene, whitePaper, savePng } from './paint.js';
 export { mapPoint };
 export function inBounds([x, y], { width = 1000, height = 700 } = {}) {
   return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && x <= width && y <= height;
@@ -9,100 +15,6 @@ export function inBounds([x, y], { width = 1000, height = 700 } = {}) {
 export function pointerSamples(event) {
   const samples = event.getCoalescedEvents?.();
   return samples?.length ? samples : [event];
-}
-
-export function paintStroke(ctx, stroke) {
-  if (stroke.clip) {
-    const { x, y, width, height } = stroke.clip;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(x, y, width, height);
-    ctx.clip();
-    ctx.translate(x, y);
-  }
-  ctx.beginPath();
-  ctx.lineCap = ctx.lineJoin = 'round';
-  ctx.lineWidth = stroke.width;
-  ctx.strokeStyle = ctx.fillStyle = stroke.erase ? '#000' : stroke.color;
-  ctx.globalAlpha = stroke.opacity ?? 1;
-  if (stroke.erase) ctx.globalCompositeOperation = 'destination-out';
-  if (stroke.points?.length === 1 || stroke.commands?.length === 1) {
-    const [x, y] = stroke.points?.[0] ?? stroke.commands[0].slice(1);
-    ctx.arc(x, y, stroke.width / 2, 0, 2 * Math.PI);
-    ctx.fill();
-  } else {
-    if (stroke.kind === 'freehand') {
-      const [[x, y]] = stroke.points;
-      ctx.moveTo(x, y);
-      for (let i = 1; i < stroke.points.length; i++) {
-        const p = stroke.points[i];
-        ctx.lineTo(p[0], p[1]);
-      }
-    } else {
-      for (const [op, ...args] of stroke.commands) {
-        if (op === 'M') ctx.moveTo(...args);
-        else if (op === 'L') ctx.lineTo(...args);
-        else ctx.quadraticCurveTo(...args);
-      }
-    }
-    ctx.stroke();
-  }
-  ctx.globalAlpha = 1;
-  if (stroke.erase) ctx.globalCompositeOperation = 'source-over';
-  if (stroke.clip) ctx.restore();
-}
-
-function newPaper({ width = 1000, height = 700 } = {}) {
-  const paper = document.createElement('canvas');
-  paper.width = width;
-  paper.height = height;
-  return paper;
-}
-
-function clear(ctx, { width = 1000, height = 700 } = {}) {
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, width, height);
-}
-
-export function whitePaper(size) {
-  const paper = newPaper(size);
-  clear(paper.getContext('2d'), paper);
-  return paper;
-}
-
-// Build an independent alpha mask just as SVG does. Cutting directly into
-// translucent paint can give its antialiased edges different coverage.
-let layer, mask;
-export function paintScene(ctx, strokes, size = ctx.canvas) {
-  clear(ctx, size);
-  for (const run of paintingRuns(strokes)) {
-    if (!run.mask) {
-      for (const s of run.strokes) paintStroke(ctx, s);
-      continue;
-    }
-    if (!layer || layer.width !== size.width || layer.height !== size.height) {
-      layer = newPaper(size);
-      mask = newPaper(size);
-    }
-    const tmp = layer.getContext('2d'), alpha = mask.getContext('2d');
-    tmp.clearRect(0, 0, size.width, size.height);
-    for (const s of run.strokes) paintStroke(tmp, s);
-    clear(alpha, size);
-    for (let e = run.mask; e; e = e.next) paintStroke(alpha, e.stroke);
-    tmp.globalCompositeOperation = 'destination-in';
-    tmp.drawImage(mask, 0, 0);
-    tmp.globalCompositeOperation = 'source-over';
-    ctx.drawImage(layer, 0, 0);
-  }
-}
-
-export function savePng(strokes, size) {
-  const paper = newPaper(size);
-  paintScene(paper.getContext('2d'), strokes, paper);
-  const link = document.createElement('a');
-  link.download = 'A-Blank-Sheet.png';
-  link.href = paper.toDataURL('image/png');
-  link.click();
 }
 
 function touches(s, [x,y], tolerance = 0) {
@@ -121,45 +33,94 @@ function touches(s, [x,y], tolerance = 0) {
   return false;
 }
 
-export function hitStroke(strokes, point, tolerance) {
-  const { deleted, restored } = editState(strokes);
-  for (let i = strokes.length - 1; i >= 0; i--) {
-    const s = strokes[i];
-    if (s.author !== 'human' || !s.points || restored.has(s.seq) || deleted.has(s.seq)) continue;
-    if (s.erase) {
-      if (touches(s, point)) return;
-    } else if (s.opacity !== 0 && touches(s, point, tolerance)) return s.seq;
+export function hitStroke(strokes, point, tolerance = 0, layer = 'base') {
+  const layers = paintLayers(strokes);
+  if (typeof Path2D !== 'undefined') {
+    const hit = makeHitTest(layers, document.createElement('canvas').getContext('2d'));
+    return hit(point,'human',layer,tolerance)?.seq;
+  }
+  // Headless callers of the original freehand helper may have no DOM.
+  const runs = layers.find(l=>l.name===layer && (!l.author || l.author==='human'))?.runs ?? [];
+  for (const run of runs.reverse()) {
+    let masked = false;
+    for (let m=run.mask; m; m=m.next) if (touches(m.stroke, point)) { masked=true; break; }
+    if (!masked) for (let i=run.strokes.length-1; i>=0; i--) {
+      const s = run.strokes[i];
+      if (s.author==='human' && s.points && s.opacity!==0 && touches(s,point,tolerance)) return s.seq;
+    }
   }
 }
 
+const samples = group => group.reduce((n,s) => n + (s.points ?? s.patch?.points ?? []).length, 0);
+
 export function bindDraw(canvas, previous = [], tools = {}) {
-  const { sheetId, revision, strokeLimit, turnLimit } = canvas.dataset;
+  const { sheetId, revision } = canvas.dataset;
+  const turnLimit = Number(canvas.dataset.turnLimit ?? LIMITS.HUMAN_POINTS_PER_TURN);
+  const byteLimit = Number(canvas.dataset.byteLimit ?? LIMITS.HUMAN_BODY_BYTES);
+  const size = canvas.width ? canvas : CANVAS;
   const ctx = canvas.getContext('2d');
   const control = key => document.getElementById('draw-' + key);
   const status = control('status');
   const finish = control('finish');
   const confirmFinish = control('finish-confirm');
   const cancelFinish = control('finish-cancel');
-  const strokes = [], redo = [];
-  const max = tools.max ?? 64;
-  const scene = () => appendTurn(previous, strokes, 'human');
-  let pointer = null, origin, total = 0, busy = false, frame, backing;
+  // One undo step can contain several COPY actions. Store the step boundaries
+  // in the private tab only; the server still receives ordinary actions.
+  let steps = [], redo = [], strokes = [], history = previous;
   let { opId, csrf } = canvas.dataset;
-  let attempted = null;
+  let pointer = null, origin, total = 0, busy = false, frame, backing, cached;
+  let attempted = null, draftWarning = '';
   const locked = () => busy || pointer !== null;
+  const scene = () => history;
 
+  function rebuild() {
+    strokes = steps.flat();
+    history = appendTurn(previous, strokes, 'human');
+    total = samples(strokes);
+  }
+  function persist() {
+    if (!tools.draft) return;
+    draftWarning = tools.draft.save({ steps, redo, attempted, opId }) ? '' :
+      '本标签页未能保存最新草稿，刷新或离开前请先交棒。';
+  }
+  function resume() {
+    const draft = tools.draft?.load();
+    if (!draft) return;
+    try {
+      const groups = [...draft.steps, ...draft.redo.slice().reverse()];
+      if (!groups.every(group=>Array.isArray(group) && group.length)) throw new Error();
+      const raw = groups.flat();
+      if (raw.length) {
+        const checked = validateHumanStrokes(raw, size);
+        if (!checked.ok || samples(raw)>turnLimit) throw new Error();
+        resolveScene(appendTurn(previous,checked.strokes,'human'), size);
+        let i = 0;
+        for (const group of groups) for (let j=0; j<group.length; j++) group[j] = checked.strokes[i++];
+      }
+      steps = draft.steps;
+      redo = draft.redo;
+      if (isOperationId(draft.opId)) {
+        opId = draft.opId;
+        attempted = draft.attempted;
+      }
+      rebuild();
+      if (groups.length) return '已恢复本标签页尚未交棒的草稿。';
+    } catch {
+      return '上次草稿无法还原，当前仅显示已交棒的画面。';
+    }
+  }
   function refresh(message) {
-    status.textContent = message ?? '';
+    status.textContent = [message, draftWarning].filter(Boolean).join(' ');
     for (const key of ['undo', 'clear', 'submit', 'submit-finish'])
       control(key).disabled = locked() || !strokes.length;
     control('redo').disabled = locked() || !redo.length;
     control('export').disabled = locked();
-    tools.refresh?.(strokes.length, locked(), scene());
+    tools.refresh?.(strokes.length, locked(), history);
   }
   function repaint(message) {
     if (frame) cancelAnimationFrame(frame);
     frame = null;
-    paintScene(ctx, scene(), canvas);
+    paintScene(ctx, history, canvas);
     refresh(message);
   }
   function changed() {
@@ -172,62 +133,88 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     const id = pointer;
     pointer = null;
     if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    tools.fitFill?.(strokes.at(-1));
+    persist();
     repaint(message);
   }
-  function add(stroke) {
+  function add(group) {
     changed();
     redo.length = 0;
-    strokes.push(stroke);
+    steps.push(group);
+    rebuild();
+  }
+  function apply(action) {
+    if (locked()) return false;
+    const checked = validateHumanStrokes(Array.isArray(action) ? action : [action], size);
+    if (!checked.ok) throw new Error(checked.error.message);
+    if (total + samples(checked.strokes) > turnLimit) throw new Error('本轮采样点过多，请分轮修改。');
+    resolveScene(appendTurn(previous, strokes.concat(checked.strokes), 'human'), size);
+    add(checked.strokes);
+    persist();
+    repaint();
+    return true;
   }
   function restore(target) {
-    if (locked() || strokes.length >= max) return;
-    add({ kind: 'restore', target });
-    repaint();
+    try { apply({ kind:'restore', target }); }
+    catch (error) { refresh(error.message); }
   }
-
+  function pen() {
+    const erase = tools.mode === 'erase';
+    const style = tools.style?.(erase) ?? {};
+    if (erase) return { ...style, erase:true, width:tools.diameter() };
+    const width = Number(document.querySelector('[name=width]').value);
+    if (!inRange(width,1,200)) throw new Error('线宽应为 1–200 像素，可以用小数。');
+    const color = document.querySelector('[name=color]:checked').value;
+    const opacity = Number(document.querySelector('[name=opacity]').value);
+    if (opacity < 1) style.opacity = opacity;
+    tools.remember?.(color);
+    return { ...style, color, width };
+  }
+  function renderStroke(s) {
+    tools.fitFill?.(s);
+    if (!cached) return paintScene(ctx, history, canvas);
+    ctx.drawImage(backing,0,0);
+    paintStroke(ctx,s);
+  }
   canvas.addEventListener('pointerdown', event => {
     if (locked() || event.button !== 0) return;
-    if (strokes.length >= max) return refresh('本轮已满，请撤销或交棒。');
     const rect = canvas.getBoundingClientRect();
     const point = mapPoint(event, rect, canvas);
     if (!inBounds(point, canvas)) return;
-    if (tools.mode === 'delete') {
-      const target = hitStroke(scene(), point, 3 * canvas.width / rect.width);
-      if (!target) return refresh('请点在自己可见的笔迹上。');
-      add({ kind: 'delete', target });
-      return repaint();
-    }
-    if (total >= Number(turnLimit)) return refresh('本轮已达采样上限，请交棒。');
+    let style;
+    try {
+      if (tools.mode === 'delete') {
+        const layer = tools.style?.(true).layer ?? 'base';
+        const target = tools.hit ? tools.hit(point,'human',layer)?.seq :
+          hitStroke(history,point,3*size.width/rect.width,layer);
+        if (!target) return refresh('请点在当前图层中自己可见的笔迹上。');
+        return apply({kind:'delete',target});
+      }
+      if (total >= turnLimit) return refresh('本轮已达采样上限，请交棒。');
+      style = pen();
+    } catch (e) { return refresh(e.message); }
     canvas.setPointerCapture(event.pointerId);
     pointer = event.pointerId;
     const last = strokes.findLast(s => s.points);
-    if (!last) origin = event.timeStamp;
     const previousEnd = last ? last.start_ms + last.points.at(-1)[2] : 0;
-    const style = tools.mode === 'erase' ? { erase: true, width: tools.diameter() } : {
-      color: document.querySelector('[name=color]:checked').value,
-      width: Number(document.querySelector('[name=width]').value),
-    };
-    if (!style.erase) {
-      const opacity = Number(document.querySelector('[name=opacity]').value);
-      if (opacity < 1) style.opacity = opacity;
-      tools.remember?.(style.color);
-    }
+    if (!last) origin = event.timeStamp;
+    // PointerEvent timestamps restart on reload. Continue at the previous
+    // sampled end, without adding the time spent away from the paper.
+    origin ??= event.timeStamp - previousEnd;
     // A translucent path must be blended only once, including where it doubles
-    // back on itself. Cache the completed paper instead of replaying past turns
-    // for every pointer sample.
-    if (!style.erase && canvas.width) {
+    // back. A new mark on the flat paper goes above the cached scene. Layers
+    // and erasers must instead be composed in their actual paint order.
+    cached = canvas.width && !style.erase && !style.layer &&
+      !history.some(s=>s.kind==='layer' || s.displayLayer);
+    if (cached) {
       backing ??= newPaper(canvas);
       backing.getContext('2d').drawImage(canvas, 0, 0);
     }
-    add({ kind: 'freehand', ...style,
-      start_ms: Math.max(previousEnd, event.timeStamp - origin), points: [[...point, 0]] });
-    total++;
-    if (style.erase) repaint('擦除中…');
-    else {
-      paintStroke(ctx, strokes.at(-1));
-      refresh('落笔中…');
-    }
-    if (total >= Number(turnLimit)) end('本轮已达采样上限，请交棒。');
+    add([{ kind:'freehand', ...style,
+      start_ms:Math.max(previousEnd,event.timeStamp-origin), points:[[...point,0]] }]);
+    renderStroke(strokes.at(-1));
+    refresh(style.erase ? '擦除中…' : '落笔中…');
+    if (total >= turnLimit) end('本轮已达采样上限，请交棒。');
   });
 
   function sample(event) {
@@ -241,16 +228,11 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       if (event.type === 'pointerup' && s.points.length === 1 && x === px && y === py) continue;
       s.points.push([x, y, Math.max(dt, e.timeStamp - origin - s.start_ms)]);
       total++;
-      if (total >= Number(turnLimit)) return end('本轮已达采样上限，请交棒。');
-      if (s.points.length >= Number(strokeLimit)) return end('此笔已达采样上限，请重新落笔。');
+      if (total >= turnLimit) return end('本轮已达采样上限，请交棒。');
     }
     if (event.type === 'pointermove' && !frame) frame = requestAnimationFrame(() => {
       frame = null;
-      if (s.erase) paintScene(ctx, scene(), canvas);
-      else {
-        ctx.drawImage(backing, 0, 0);
-        paintStroke(ctx, s);
-      }
+      renderStroke(s);
     });
   }
   canvas.addEventListener('pointermove', sample);
@@ -262,28 +244,23 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   for (const name of ['pointercancel', 'lostpointercapture'])
     canvas.addEventListener(name, e => { if (pointer === e.pointerId) end(); });
   window.addEventListener('blur', () => end());
-  control('undo').onclick = () => {
-    if (locked() || !strokes.length) return;
+  function rewind(step) {
+    if (locked()) return;
     changed();
-    const s = strokes.pop();
-    total -= s.points?.length ?? 0;
-    redo.push(s);
+    step();
+    rebuild();
+    persist();
     repaint();
+  }
+  control('undo').onclick = () => {
+    if (steps.length) rewind(()=>redo.push(steps.pop()));
   };
   control('redo').onclick = () => {
-    if (locked() || !redo.length) return;
-    changed();
-    const s = redo.pop();
-    total += s.points?.length ?? 0;
-    strokes.push(s);
-    repaint();
+    if (redo.length) rewind(()=>steps.push(redo.pop()));
   };
-  control('clear').onclick = () => {
-    changed();
-    redo.push(...strokes.reverse());
-    total = strokes.length = 0;
-    repaint();
-  };
+  control('clear').onclick = () => rewind(()=>{
+    while (steps.length) redo.push(steps.pop());
+  });
   control('export').onclick = () => savePng(scene(), canvas);
   finish.onclick = event => {
     if (!strokes.length) return;
@@ -301,50 +278,62 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     if (busy || pointer !== null || !strokes.length) return;
     confirmFinish.hidden = true;
     if (attempted && attempted !== action) changed();
+    const body = JSON.stringify({ csrf, op_id: opId, action, expected_revision: Number(revision), strokes });
+    if (total > turnLimit || new TextEncoder().encode(body).byteLength > byteLimit)
+      return refresh('本轮数据过大。请先导出 PNG 留存，撤销部分操作后分轮交棒。');
     attempted = action;
+    persist();
     busy = true;
+    let message;
     refresh('正在提交…');
     try {
       const response = await fetch(`/api/sheets/${sheetId}/human-turn`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ csrf, op_id: opId, action, expected_revision: Number(revision), strokes }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
       });
       const data = await response.json();
-      if (response.ok) return location.assign(data.location);
+      if (response.ok && data.location) {
+        tools.draft?.clear();
+        return location.assign(data.location);
+      }
       if (response.status === 403 && data.code === 'CSRF_EXPIRED' && data.csrf) {
         csrf = data.csrf;
-        refresh('服务已重启，笔迹已保留。请再次点击原按钮确认提交。');
-      } else refresh(data.message ?? '提交失败，笔迹已保留。');
+        message = '服务已重启，笔迹已保留。请再次点击原按钮确认提交。';
+      } else message = data.message ?? '提交失败，笔迹已保留。';
     } catch {
-      refresh('网络中断，笔迹已保留。请点击原按钮重试。');
+      message = '网络中断，笔迹已保留。请点击原按钮重试。';
     } finally {
       busy = false;
-      refresh(status.textContent);
+      refresh(message);
     }
   }
   control('submit').onclick = () => submit('commitTurn');
   control('submit-finish').onclick = () => submit('commitAndFinish');
-  repaint();
-  return { locked, restore, hasChanges: () => strokes.length > 0 };
+  repaint(resume());
+  return { locked, restore, apply, scene, hasChanges: () => strokes.length > 0 };
 }
 
 function setup(canvas) {
   const byId = id => document.getElementById(id);
-  const previous = JSON.parse(byId('committed').content.textContent);
+  const previous = readHistory();
   const diameter = byId('eraser'), list = byId('restore-list'), tip = byId('tip');
   const modes = document.querySelectorAll('[data-mode]');
+  let inspector;
   const tools = {
-    max: +byId('count').dataset.max,
+    draft: tabDraft(canvas.dataset.sheetId,'human',canvas.dataset.revision),
     mode: 'pen',
     remember: bindPalette(canvas),
     diameter: () => +diameter.value,
+    style: erase => inspector.style(erase),
+    fitFill: stroke => inspector.fitFill(stroke),
+    hit: (...args) => inspector.hit(...args),
     refresh(n, busy, all) {
       counter(n);
-      list.disabled = busy || n >= tools.max;
+      list.disabled = busy;
       if (busy) return;
+      inspector?.refresh();
       const { restored } = editState(all);
-      const edits = previous.filter(s => s.author === 'human' && isEdit(s)
-        && s.kind !== 'restore' && !restored.has(s.seq));
+      const edits = previous.filter(s => s.author === 'human' && (s.erase || s.kind === 'delete')
+        && !restored.has(s.seq));
       list.replaceChildren(new Option('恢复以前的擦除', ''));
       for (const s of edits.reverse())
         list.add(new Option(`撤回 #${s.seq} · ${s.erase ? '局部擦除' : '整笔删 #' + s.target}`, s.seq));
@@ -352,7 +341,10 @@ function setup(canvas) {
     },
   };
   const draw = bindDraw(canvas, previous, tools);
-  const view = bindView(canvas, { drawing: true, locked: draw.locked });
+  const view = bindView(canvas, { drawing:true, locked:draw.locked,
+    selecting:()=>inspector?.selecting(), hit:p=>inspector?.hit(p) });
+  inspector = bindInspector({ author:'human', surface:canvas, view, scene:draw.scene, apply:draw.apply,
+    active:()=>!draw.locked(), status:message=>byId('draw-status').textContent=message });
   list.onchange = () => { if (list.value) draw.restore(+list.value); };
   diameter.oninput = () => { byId('diameter').textContent = diameter.value; };
   for (const button of modes) button.onclick = () => {
@@ -363,7 +355,7 @@ function setup(canvas) {
     tip.hidden = true;
   };
   canvas.addEventListener('pointermove', e => {
-    tip.hidden = tools.mode !== 'erase' || view.panning();
+    tip.hidden = tools.mode !== 'erase' || view.panning() || inspector.selecting();
     if (tip.hidden) return;
     const rect = tip.parentElement.getBoundingClientRect();
     const size = diameter.value / canvas.width * canvas.getBoundingClientRect().width;

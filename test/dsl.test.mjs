@@ -14,16 +14,19 @@ test('混合坐标、空行与 CRLF', () => {
   assert.deepEqual(p.strokes[0], { kind:'vector', width:5, color:'#be185d', commands:[['M',1,0],['Q',.1,2,3,4]] });
 });
 
-test('64 笔可用，65 笔定位到第一笔超限行', () => {
-  assert.equal(parseTurnDsl(multi(64)).strokes.length, 64);
-  const { error } = parseTurnDsl(multi(65));
-  assert.equal(error.stroke_no, 65);
-  assert.equal(error.line, 193);
+test('超过 64 笔仍可继续，追加错误保留全轮笔序和物理行号', () => {
+  const raw = multi(1000);
+  const result = parseTurnDsl(raw);
+  assert.equal(result.strokes.length, 1000);
+  assert.equal(result.locations[999], 2998);
+  const { error } = parseTurnDsl(raw + '\n\nM 1 2\nQ 5 6');
+  assert.equal(error.stroke_no, 1001);
+  assert.equal(error.line, 3002);
 });
 
-test('24 段、131072 字符上下界', () => {
-  assert.ok(parseTurnDsl('M 0,0' + '\nL 1 1'.repeat(24)).ok);
-  assert.equal(parseTurnDsl('M 0,0' + '\nL 1 1'.repeat(25)).error.line, 26);
+test('长路径不截断，仍验证整轮字符总量', () => {
+  const long = parseTurnDsl('M 0,0' + '\nQ 1 0 1 1'.repeat(4096));
+  assert.equal(long.strokes[0].commands.length, 4097);
   assert.ok(parseTurnDsl(line.padEnd(LIMITS.DSL_LENGTH)).ok);
   assert.ok(!parseTurnDsl(line.padEnd(LIMITS.DSL_LENGTH + 1)).ok);
 });
@@ -44,7 +47,7 @@ test('64 笔各 24 条曲线，逐笔颜色、线宽与透明度均能保存', (
     assert.equal(s.width,WIDTHS[i % WIDTHS.length]);
     assert.equal(s.opacity,i/64);
   }
-  assert.deepEqual(validateVectorStrokes(result.strokes, undefined, size), result);
+  assert.deepEqual(validateVectorStrokes(result.strokes, undefined, size), {ok:true, strokes:result.strokes});
 });
 
 test('PEN 仅影响当前笔，默认值按项补齐，旧格式序列化保持兼容', () => {
@@ -65,7 +68,7 @@ test('局部擦除、整笔操作与边界校验，删除和恢复必须单独�
     {kind:'delete',target:15}, {kind:'restore',target:15},
   ]);
   for (const raw of ['ERASE 0\nM 1 1','ERASE 201\nM 1 1','ERASE 1.5\nM 1 1','ERASE 15','ERASE 15\nL 2 3',
-    'PEN #gggggg\n'+line,'PEN 非预设色\n'+line,'PEN red 3 1.1\n'+line,'PEN red 4\n'+line,
+    'PEN #gggggg\n'+line,'PEN 非预设色\n'+line,'PEN red 3 1.1\n'+line,'PEN red 201\n'+line,
     'PEN red\nERASE 4\nM 1 1','DELETE 0','RESTORE -1','RESTORE 1.5','DELETE 9007199254740992',
     'DELETE 1\nRESTORE 1','DELETE 1\n'+line,line+'\nDELETE 2'])
     assert.ok(!parseTurnDsl(raw).ok, raw);
@@ -115,13 +118,13 @@ test('手绘保留重复采样、相等时间及单点', () => {
 });
 
 test('手绘严检类型、时间、边界、样式', () => {
-  for (const patch of [{kind:'vector'}, {color:'white'}, {width:4}, {start_ms:-1}, {start_ms:Infinity},
+  for (const patch of [{kind:'vector'}, {color:'white'}, {width:.99}, {start_ms:-1}, {start_ms:Infinity},
     ...[[],[[1,2]],[[0,0,-1]],[[0,0,3],[1,2,1]],[[0,0,NaN]],[[1001,0,0]],[[0,-1,0]],[[0,'1',0]]].map(points=>({points}))])
     assert.ok(!validateHumanStrokes([{...dot,...patch}]).ok);
   assert.ok(!validateHumanStrokes([]).ok);
 });
 
-test('手绘和向量仅返回白名单字段，整笔操作和局部擦除都计入上限', () => {
+test('手绘和向量仅返回白名单字段，整笔操作和局部擦除均能超过旧上限', () => {
   const vector = parseTurnDsl(line).strokes[0];
   for (const [check,ink] of [[validateVectorStrokes,vector],[validateHumanStrokes,dot]]) {
     const extra = {author:'other',seq:-1,clip:[1,2,3,4],turn_no:500};
@@ -134,15 +137,14 @@ test('手绘和向量仅返回白名单字段，整笔操作和局部擦除都�
       {...rubber,width:201}, {...rubber,width:-1}, {...op,target:'1'}, {...op,target:0}])
       assert.ok(!check([s]).ok);
     assert.ok(check(Array(64).fill(op)).ok);
-    assert.equal(check([...Array(64).fill(op),rubber]).error.code,'STROKE_COUNT');
+    assert.ok(check([...Array(128).fill(op),rubber]).ok);
   }
 });
 
-test('手绘点数上限与笔数上限分别校验', () => {
-  const full = [dots(20000), dots(20000), dots(10000)];
+test('手绘允许大量笔迹与长笔，替换点和普通笔共同校验采样总量', () => {
+  const full = [dots(LIMITS.HUMAN_POINTS_PER_TURN)];
   assert.ok(validateHumanStrokes(full).ok);
-  assert.ok(validateHumanStrokes(Array(64).fill(dot)).ok);
-  assert.ok(!validateHumanStrokes(Array(65).fill(dot)).ok);
+  assert.ok(validateHumanStrokes(Array(1000).fill(dot)).ok);
   assert.ok(!validateHumanStrokes([...full,dot]).ok);
-  assert.ok(!validateHumanStrokes([dots(20001)]).ok);
+  assert.ok(!validateHumanStrokes([...full,{kind:'edit',targets:[1],patch:{points:[[1,1]]}}]).ok);
 });

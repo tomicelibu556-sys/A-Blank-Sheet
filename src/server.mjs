@@ -1,8 +1,9 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { DatabaseSync, backup } from 'node:sqlite';
 import { createServer as createHttpServer } from 'node:http';
-import { resolve } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CANVAS, DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isSize, isDraftId, isSheetId, isOperationId } from './protocol.mjs';
 import { parseTurnDsl } from './dsl.mjs';
@@ -11,11 +12,16 @@ import { appendTurn } from './assets/scene.js';
 import { openStore, StoreError } from './store.mjs';
 import * as html from './html.mjs';
 
-const assets = new Map(['draw', 'animate', 'scene', 'controls'].map(name => [
+const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'drafts'].map(name => [
   `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
 ]));
+for (const name of ['dsl', 'protocol']) {
+  assets.set('/' + name + '.mjs', readFileSync(new URL('./' + name + '.mjs', import.meta.url)));
+}
+const manual = readFileSync(new URL('../docs/commands.md', import.meta.url), 'utf8');
+const example = readFileSync(new URL('../docs/sunset.txt', import.meta.url), 'utf8');
 // The form still works without JS. Only these exact local controls may run on
-// private forms. No network API, storage of drafts or inline scripts are needed.
+// private forms. Imported modules are local assets. No network API or inline code.
 const integrity = 'sha256-' + createHash('sha256').update(assets.get('/assets/controls.js')).digest('base64');
 const policy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; ";
 const headers = {
@@ -25,9 +31,14 @@ const headers = {
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
 function send(res, status, body, type = 'text/html', active = false) {
+  // Keep the private form's entry point pinned. Allow its fixed module graph
+  // only on this exact listener, with no fetch/XHR or inline scripts.
+  const imports = active === 'controls' ? [...assets.keys()]
+    .filter(path=>!['/assets/controls.js','/assets/draw.js','/assets/animate.js'].includes(path))
+    .map(path=>'http://127.0.0.1:'+res.socket.localPort+path).join(' ') : '';
   res.writeHead(status, {
     ...headers, 'Content-Type': type + '; charset=utf-8',
-    'Content-Security-Policy': policy + (active === 'controls' ? `script-src '${integrity}'; connect-src 'none'`
+    'Content-Security-Policy': policy + (active === 'controls' ? `script-src '${integrity}' ${imports}; connect-src 'none'`
       : active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
     ...res.getHeaders(),
   });
@@ -118,7 +129,7 @@ function viewInput(body) {
   const { color = DEFAULT_STYLES.xiaolong.color } = body;
   // The textarea counts each newline once, even when the form sends CRLF.
   const dsl = (body.dsl ?? '').replace(/\r\n?/g, '\n');
-  const width = integer(body.width ?? '3');
+  const width = body.width === undefined ? 3 : Number(body.width);
   const opacity = body.opacity === undefined ? 1 : Number(body.opacity);
   if (!GUIDES.includes(guide) || !ZOOMS.includes(zoom) || !isStyle({ color, width, opacity })
       || body.opacity?.trim() === '' || dsl.length > LIMITS.DSL_LENGTH) fail();
@@ -138,6 +149,30 @@ function paperSize(body) {
   const size = { width: integer(body.width), height: integer(body.height) };
   if (!isSize(size)) fail(400, 'INVALID_SIZE', '请返回画册，宽高分别填 128–4096 的整数，总计最多 1200 万像素。');
   return size;
+}
+
+// The artists may still have worked since installation. Snapshot *at first
+// start*, using SQLite's online backup API to include all committed WAL pages.
+// A failed backup or integrity check must leave migration unstarted.
+async function beforeMigration(path) {
+  if (path === ':memory:' || !existsSync(path)) return;
+  const source = new DatabaseSync(path, {readOnly:true});
+  try {
+    const version = source.prepare('PRAGMA user_version').get().user_version;
+    if (![1,2].includes(version)) return;
+    const dir = join(dirname(path),'backups');
+    mkdirSync(dir,{recursive:true});
+    const name = 'before-v3-'+new Date().toISOString().replaceAll(':','-')+'-'+randomId()+'.sqlite';
+    const dest = join(dir,name);
+    await backup(source,dest);
+    const copy = new DatabaseSync(dest,{readOnly:true});
+    try {
+      if (copy.prepare('PRAGMA integrity_check').get().integrity_check!=='ok' ||
+          copy.prepare('PRAGMA foreign_key_check').get() ||
+          copy.prepare('PRAGMA user_version').get().user_version!==version)
+        throw new Error('升级前备份检查失败，已停止升级。');
+    } finally { copy.close(); }
+  } finally { source.close(); }
 }
 
 export function createServer({
@@ -178,9 +213,18 @@ export function createServer({
     for (const [key, draft] of drafts) {
       if (draft.id === sheet.id && draft.owner === owner) drafts.delete(key);
     }
-    while (drafts.size >= LIMITS.MAX_DRAFTS) drafts.delete(drafts.keys().next().value);
+    // Bound the in-memory cache by estimated weight as well as namespace
+    // count. A large manual preview must not multiply across 256 sessions.
+    const weight = input.dsl.length * 2 + (strokes ? JSON.stringify(strokes).length * 3 : 0);
+    let used = weight;
+    for (const draft of drafts.values()) used += draft.weight;
+    for (const [key, draft] of drafts) {
+      if (drafts.size < LIMITS.MAX_DRAFTS && used <= 64 * 1024 * 1024) break;
+      used -= draft.weight;
+      drafts.delete(key);
+    }
     const key = randomId();
-    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, input, strokes, expires });
+    drafts.set(key, { id: sheet.id, revision: sheet.revision, owner, input, strokes, expires, weight });
     redirect(res, `/s/${sheet.id}/d/${key}`);
   }
 
@@ -198,6 +242,13 @@ export function createServer({
   function get(req, res, id, route, query) {
     const sheet = store.getSheet(id);
     const finished = sheet.status === 'finished';
+    if (route === 'notes') {
+      const author = query.author ?? sheet.current_turn ?? 'human';
+      if (!['human','xiaolong'].includes(author)) fail();
+      const note_id = randomUUID();
+      const token = (key, rev) => sign(id, 'notes', author, key, rev);
+      return page(res, html.renderNotes({ sheet, author, note_id, token, notes: store.notes(id) }));
+    }
     if (route === 'canvas.svg') {
       const rev = integer(query.rev);
       if (rev !== sheet.revision) stale();
@@ -251,6 +302,20 @@ export function createServer({
   }
 
   function post(req, res, id, route, body) {
+    if (route === 'cover') {
+      const version = integer(body.cover_version);
+      if (!['0','1'].includes(body.hidden)) fail();
+      if (!eq(body.cover_token, sign(id, 'cover', version, body.hidden))) expired();
+      store.setCover({ sheet_id: id, version, hidden: body.hidden === '1' });
+      return redirect(res, '/');
+    }
+    if (route === 'notes') {
+      const version = integer(body.version);
+      const { author, note_id } = body;
+      if (!eq(body.note_token, sign(id, 'notes', author, note_id, version))) expired();
+      store.saveNote({ sheet_id: id, author, note_id, version, text: body.text?.replace(/\r\n?/g, '\n'), now: now() });
+      return redirect(res, `/s/${id}/notes?author=${author}`);
+    }
     const human = route === 'api/human-turn';
     const separate = route === 'finish' || route === 'expand';
     const author = human ? 'human' : separate ? body.author : 'xiaolong';
@@ -300,8 +365,11 @@ export function createServer({
     try {
       store.validateEdits(id, 'xiaolong', parsed.strokes);
     } catch (e) {
-      if (e instanceof StoreError && e.statusCode === 422)
-        return editor(res, sheet, { ...input, error: e.message }, 422);
+      if (e instanceof StoreError && e.statusCode === 422) {
+        const line = parsed.locations?.[e.stroke_no - 1];
+        const error = line ? e.message.replace(' 笔 ·', ` 笔，第 ${line} 行 ·`) : e.message;
+        return editor(res, sheet, { ...input, error }, 422);
+      }
       throw e;
     }
     return saveDraft(res, sheet, owner, input, parsed.strokes);
@@ -309,6 +377,7 @@ export function createServer({
 
   async function handle(req, res) {
     if (header(req, 'host') !== `${host}:${actualPort}`) forbidden();
+    if (!store) fail(503,'STARTING','正在备份画册，请稍后再试。');
     const isGet = req.method === 'GET';
     if (!isGet && req.method !== 'POST') fail(405, 'METHOD', '不支持此请求方式。');
     if (isGet && !allowGet(req)) forbidden();
@@ -318,8 +387,11 @@ export function createServer({
     const body = isGet ? null : await readBody(req, app.url, api);
     if (isGet) {
       if (path === '/health') return json(res, 200, { status: 'ok', service: 'ABlankSheet', port: actualPort });
+      if (path === '/commands') return page(res, html.renderManual(manual, example));
       if (path === '/') return page(res, html.renderHome({
-        sheets: store.listSheets(), csrf: sign('createSheet'), op_id: randomUUID(),
+        sheets: store.album().map(s => ({ ...s,
+          cover_token: sign(s.id, 'cover', s.cover_version, s.hidden ? '0' : '1') })),
+        csrf: sign('createSheet'), op_id: randomUUID(),
       }));
       if (assets.has(path)) return send(res, 200, assets.get(path), 'text/javascript');
     } else if (path === '/sheets') {
@@ -334,7 +406,7 @@ export function createServer({
     if (!match || !isSheetId(match[1]) || (!api && match[2].includes('/') && !match[2].startsWith('d/'))) missing();
     const [, id, suffix] = match, route = api ? 'api/' + suffix : suffix;
     if (isGet) return get(req, res, id, route, parameters(search));
-    if (!['view', 'preview', 'turn', 'finish', 'expand', 'api/human-turn'].includes(route)) missing();
+    if (!['view', 'preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'api/human-turn'].includes(route)) missing();
     return post(req, res, id, route, body);
   }
 
@@ -346,22 +418,27 @@ export function createServer({
         new StoreError(500, 'INTERNAL', '服务暂时不可用。');
       if (statusCode === 500) console.error(error);
       if (req.url.startsWith('/api/')) json(res, statusCode, { code, message });
-      else send(res, statusCode, html.renderError({ statusCode, title: code, message }));
+      else {
+        const id = /^\/s\/([^/]+)\/(?:d\/[0-9a-f]{32}|preview|turn)$/.exec(req.url)?.[1];
+        send(res, statusCode, html.renderError({ statusCode, title: code, message,
+          recover: isSheetId(id) ? id : undefined }));
+      }
     });
   });
   async function start() {
     if (server.listening) return app;
     secret = randomBytes(32);
-    store = openStore({ filePath: database });
     try {
+      // Never migrate a live studio just because its shortcut was clicked twice.
       server.listen({ host, port });
       await once(server, 'listening');
+      actualPort = server.address().port;
+      await beforeMigration(database);
+      store = openStore({ filePath: database });
     } catch (error) {
-      store.close();
-      store = null;
+      await close();
       throw error;
     }
-    actualPort = server.address().port;
     return app;
   }
   async function close() {

@@ -43,12 +43,28 @@ test('色名和 HEX 统一为六位小写色值，样式透明度限 0 至 1', (
   for (const opacity of [null,'0',true,-.01,1.1,Infinity,NaN]) assert.ok(!p.isStyle({...style,opacity}));
 });
 
-test('绘画、编码表单与私密草稿的上限', () => {
+test('线宽区间、笔端、柔边、渐变与图层名', () => {
+  const pen = { color:'#aabbcc', width:2.75, cap:'butt', blur:0.5 };
+  for (const width of [1,1.01,2.75,97.1234,200]) assert.ok(p.isStyle({...pen,width}));
+  for (const width of [0,.99,200.01,'5',NaN,null]) assert.ok(!p.isStyle({...pen,width}));
+  for (const cap of ['round','butt','square']) assert.ok(p.isStyle({...pen,cap}));
+  for (const patch of [{cap:'flat'},{blur:-.01},{blur:48.01},{closed:'yes'},{noStroke:1}])
+    assert.ok(!p.isStyle({...pen,...patch}));
+  const fill = {type:'linear',colors:['#aaaaaa','#bbbbaa'],coords:[0,1,1,1],opacity:.5};
+  assert.ok(p.isFill(fill));
+  assert.ok(p.isStyle({...pen,fill}));
+  for (const patch of [{type:'pattern'},{colors:['#fff','#000']},{colors:Array(9).fill('#000000')},
+    {opacity:1.1},{coords:[1,1,1,1]},{coords:[1,1,NaN,1]}]) assert.ok(!p.isFill({...fill,...patch}));
+  for (const good of ['天空_3','Evening-2','日'.repeat(32)]) assert.ok(p.isName(good));
+  for (const bad of [null,'','名'.repeat(33),'两个 字','<b>']) assert.ok(!p.isName(bad));
+});
+
+test('编码表单与私密草稿设总容量，笔数与曲线段数不设上限', () => {
   assert.ok(Object.isFrozen(p.LIMITS));
   assert.deepEqual(p.LIMITS, {
-    VECTOR_STROKES_PER_TURN: 64, VECTOR_SEGMENTS_PER_STROKE: 24, ERASER_MAX: 200, DSL_LENGTH: 131072,
-    FORM_BODY_BYTES: 1200000, HUMAN_BODY_BYTES: 4194304, HUMAN_POINTS_PER_STROKE: 20000,
-    HUMAN_POINTS_PER_TURN: 50000, DRAFT_TTL_MS: 1800000, MAX_DRAFTS: 256, TITLE_LENGTH: 40,
+    ERASER_MAX: 200, DSL_LENGTH: 2_000_000,
+    FORM_BODY_BYTES: 18_100_000, HUMAN_BODY_BYTES: 16_777_216,
+    HUMAN_POINTS_PER_TURN: 400_000, DRAFT_TTL_MS: 1800000, MAX_DRAFTS: 256, TITLE_LENGTH: 40,
   });
 });
 
