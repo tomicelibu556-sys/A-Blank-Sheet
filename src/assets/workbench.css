@@ -13,6 +13,10 @@
 .manual h2{margin-bottom:0;font-size:22px}
 .manual #sample+pre{max-height:65vh}
 .tools [name=width]{width:87px}
+@media(min-width:1100px){
+  main:has(#draw-canvas) .viewport.interactive{height:clamp(230px,calc(100dvh - 303px),1300px)}
+  main:fullscreen:has(#draw-canvas) .viewport.interactive{height:calc(100dvh - 198px)}
+}
 #jump{position:relative;z-index:6}
 #jump summary{padding-inline:4px}
 #jump>div{position:absolute;top:100%;left:0;background:white;border:1px solid #deddd8;border-radius:10px;padding:12px;box-shadow:0 6px 26px #2221;width:min(340px,85vw)}

@@ -66,6 +66,10 @@ await verify(async()=>{
   await page.fill(dsl,first);
   await waitInk(100);
   const partial = await pixels(live,[]);
+  await page.press('[name=width]','Enter');
+  assert.equal(page.url(),base+'/turn');
+  assert.equal(await page.isVisible(live),true);
+  assert.deepEqual(await pixels(live,[]),partial);
   const broken = first+'\n\nPEN #aa00ff 2.5\nM 12,13\nQ 4';
   await page.fill(dsl,broken);
   await failLine();
@@ -134,6 +138,16 @@ await verify(async()=>{
   assert.ok(delta.mean<0.3 && delta.max<=4);
   await capture('03-sunset');
   const serverPixels = await pixels(image,[]);
+  const posts = [];
+  const listener = req => { if (req.method()==='POST') posts.push(req.url()); };
+  page.on('request',listener);
+  await page.press('[name=width]','Enter');
+  assert.equal(await page.isEnabled('button[value=commitTurn]'),true);
+  assert.equal(page.url(),priv);
+  assert.deepEqual(await pixels(image,[]),serverPixels);
+  page.off('request',listener);
+  assert.deepEqual(posts,[]);
+  record('线宽输入框回车不会触发静态表单或丢掉核对结果',true);
   assert.equal((await other.goto(priv)).status(),404);
   assert.ok(!(await other.content()).includes('LAYER NEW'));
   await other.close();

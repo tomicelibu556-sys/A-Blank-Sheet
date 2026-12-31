@@ -232,7 +232,10 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   function paint(data, result) {
     scene = result.all;
     lastGood = data;
-    live.hidden = verified() && data.text===original.text;
+    // A static /view round-trip can contain commands with no verified SVG.
+    // Only use the server image when it actually represents this draft.
+    live.hidden = verified() && data.text===original.text &&
+      (!original.text.trim() || !!$('draft-notice')) && !(image.complete && !image.naturalWidth);
     if (!live.hidden) paintScene(ctx,scene,size);
     inspector?.refresh();
   }
@@ -380,10 +383,22 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   $('expand').onclick = e => {
     if ((area.value || batch.value) && !confirm('扩纸会改变坐标，当前草稿无法带到新纸。请先另存指令。确定继续？')) e.preventDefault();
   };
+  // Hidden no-script controls must never become the form's implicit action.
+  for (const b of form.querySelectorAll('.static-only button')) b.disabled = true;
+  form.addEventListener('keydown',e=>{
+    if (e.key==='Enter' && !e.isComposing && e.target.matches('input')) e.preventDefault();
+  });
+  image.addEventListener('error',()=>{
+    if (!live.hidden) return;
+    live.hidden = false;
+    paintScene(ctx,scene,size);
+    status('已用本页内容还原画面。请重新私密试画。',true);
+  });
   let recheck = false;
   form.addEventListener('submit',e=>{
     const confirm = e.submitter?.name==='action';
-    recheck = !confirm;
+    recheck = e.submitter?.getAttribute('formaction')?.endsWith('/preview');
+    if (!confirm && !recheck) return e.preventDefault();
     if (!area.value.trim()) {
       e.preventDefault();
       status('请先落笔。',true);
