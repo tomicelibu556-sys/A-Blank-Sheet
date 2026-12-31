@@ -18,6 +18,7 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
   const view = surface.closest('.viewport'), paper = view.querySelector('.paper');
   const width = +view.dataset.w, height = +view.dataset.h;
   const pan = byId('pan'), guide = byId('guide'), grid = byId('grid');
+  const viewport = document.querySelector('input[name=viewport]');
   document.body.classList.add('ready');
   view.classList.add('interactive');
   let scale, x, y, drag, space = false;
@@ -28,12 +29,13 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
     y = constrain(y, h, view.clientHeight);
     Object.assign(paper.style, { width: w + 'px', height: h + 'px', transform: `translate(${x}px,${y}px)` });
     byId('zoom-label').textContent = Math.round(100 * scale) + '%';
+    if (viewport) viewport.value = [scale / fitScale(), (view.clientWidth/2-x)/w, (view.clientHeight/2-y)/h].join(',');
   }
   const fitScale = () => Math.min((view.clientWidth - 16) / width, (view.clientHeight - 16) / height);
-  function fit(factor = 1) {
-    scale = fitScale() * factor;
-    x = (view.clientWidth - width * scale) / 2;
-    y = (view.clientHeight - height * scale) / 2;
+  function fit(factor = 1, cx = .5, cy = .5) {
+    scale = clamp(fitScale() * factor, fitScale() / 2, Math.max(8, fitScale() * 4));
+    x = view.clientWidth / 2 - width * scale * cx;
+    y = view.clientHeight / 2 - height * scale * cy;
     render();
   }
   function zoom(factor, a = view.clientWidth / 2, b = view.clientHeight / 2) {
@@ -107,7 +109,12 @@ export function bindView(surface, { drawing = false, locked = () => false } = {}
   for (const type of ['pointerup','pointercancel','lostpointercapture'])
     view.addEventListener(type, e => { if (drag?.id === e.pointerId) release(); });
   window.addEventListener('blur', () => { release(); space = false; cursor(); });
-  fit(Number(view.dataset.zoom));
+  // Round-trip view state only with this private form. Never put it, or the
+  // drawing commands, into browser storage or the URL.
+  const saved = viewport?.value.split(',').map(Number);
+  if (saved?.length === 3 && saved.every(Number.isFinite) && saved.slice(1).every(n => n >= 0 && n <= 1))
+    fit(...saved);
+  else fit(Number(view.dataset.zoom));
   let previous = [view.clientWidth, view.clientHeight];
   new ResizeObserver(() => {
     if (previous[0] !== view.clientWidth || previous[1] !== view.clientHeight) {
@@ -159,7 +166,12 @@ export function bindPalette(surface) {
   palette.addEventListener('change', e => {
     if (e.target.name === 'color') show(e.target.value);
   });
-  document.addEventListener('pointerdown', e => { if (!palette.contains(e.target)) palette.open = false; });
+  // A canvas starts sampling on pointerdown, before the browser normally
+  // dispatches change on a text field. Commit the typed color first.
+  document.addEventListener('pointerdown', e => {
+    if (document.activeElement === custom && e.target !== custom) custom.blur();
+    if (!palette.contains(e.target)) palette.open = false;
+  }, true);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') palette.open = false; });
   picker.oninput = () => choose(picker.value);
   custom.onchange = () => {

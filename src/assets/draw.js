@@ -70,9 +70,9 @@ export function whitePaper(size) {
   return paper;
 }
 
-// Only masked runs use a transparent scratch layer. Clearing a hole on this
-// layer cannot remove any earlier, interleaved ink on the destination canvas.
-let layer;
+// Build an independent alpha mask just as SVG does. Cutting directly into
+// translucent paint can give its antialiased edges different coverage.
+let layer, mask;
 export function paintScene(ctx, strokes, size = ctx.canvas) {
   clear(ctx, size);
   for (const run of paintingRuns(strokes)) {
@@ -80,11 +80,18 @@ export function paintScene(ctx, strokes, size = ctx.canvas) {
       for (const s of run.strokes) paintStroke(ctx, s);
       continue;
     }
-    if (!layer || layer.width !== size.width || layer.height !== size.height) layer = newPaper(size);
-    const tmp = layer.getContext('2d');
+    if (!layer || layer.width !== size.width || layer.height !== size.height) {
+      layer = newPaper(size);
+      mask = newPaper(size);
+    }
+    const tmp = layer.getContext('2d'), alpha = mask.getContext('2d');
     tmp.clearRect(0, 0, size.width, size.height);
     for (const s of run.strokes) paintStroke(tmp, s);
-    for (let e = run.mask; e; e = e.next) paintStroke(tmp, e.stroke);
+    clear(alpha, size);
+    for (let e = run.mask; e; e = e.next) paintStroke(alpha, e.stroke);
+    tmp.globalCompositeOperation = 'destination-in';
+    tmp.drawImage(mask, 0, 0);
+    tmp.globalCompositeOperation = 'source-over';
     ctx.drawImage(layer, 0, 0);
   }
 }

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CANVAS, DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isDraftId, isSheetId, isOperationId } from './protocol.mjs';
+import { CANVAS, DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isSize, isDraftId, isSheetId, isOperationId } from './protocol.mjs';
 import { parseTurnDsl } from './dsl.mjs';
 import { renderCanvasSvg, renderGuideSvg } from './svg.mjs';
 import { appendTurn } from './assets/scene.js';
@@ -122,7 +122,9 @@ function viewInput(body) {
   const opacity = body.opacity === undefined ? 1 : Number(body.opacity);
   if (!GUIDES.includes(guide) || !ZOOMS.includes(zoom) || !isStyle({ color, width, opacity })
       || body.opacity?.trim() === '' || dsl.length > LIMITS.DSL_LENGTH) fail();
-  return { guide, zoom, color, width, opacity, dsl };
+  const viewport = body.set_zoom ? '' : body.viewport ?? '';
+  if (viewport.length > 96 || (viewport && !/^[\d.e+-]+,[\d.e+-]+,[\d.e+-]+$/.test(viewport))) fail();
+  return { guide, zoom, viewport, color, width, opacity, dsl };
 }
 const matches = (a, b) => a && a.color === b.color && a.width === b.width && a.opacity === b.opacity && a.dsl === b.dsl;
 
@@ -133,7 +135,9 @@ function paperSize(body) {
     return { width: chosen.width, height: chosen.height };
   }
   if (!body.size && body.width === undefined && body.height === undefined) return CANVAS;
-  return { width: integer(body.width), height: integer(body.height) };
+  const size = { width: integer(body.width), height: integer(body.height) };
+  if (!isSize(size)) fail(400, 'INVALID_SIZE', '请返回画册，宽高分别填 128–4096 的整数，总计最多 1200 万像素。');
+  return size;
 }
 
 export function createServer({

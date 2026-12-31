@@ -71,10 +71,10 @@ async function at(selector, x, y) {
   const [w,h] = await page.locator('.viewport').evaluate(e => [+e.dataset.w,+e.dataset.h]);
   return [b.x + b.width*x/w, b.y+b.height*y/h];
 }
-async function line(x,y,u=x,v=y) {
+async function line(x,y,u=x,v=y,steps=6) {
   await page.mouse.move(...await at(draw,x,y));
   await page.mouse.down();
-  if (x !== u || y !== v) await page.mouse.move(...await at(draw,u,v),{steps:6});
+  if (x !== u || y !== v) await page.mouse.move(...await at(draw,u,v),{steps});
   await page.mouse.up();
 }
 async function zoomAndPan(selector) {
@@ -170,23 +170,27 @@ try {
   await click('#eyedrop');
   await line(500,400);
   assert.equal(await page.inputValue('#picker'),'#2563eb');
+  await page.selectOption('[name=width]','12');
   await click('summary');
   await page.fill('#custom-color','240,45,65');
-  await page.press('#custom-color','Enter');
-  await click('summary');
-  await page.selectOption('[name=width]','12');
+  // Draw directly, without Enter or an intermediate click outside the field.
   await line(430,400,770,400); // #65
+  assert.equal(await page.inputValue('#picker'),'#f02d41');
   await expect(draw,[red,red,blue,green,white,white]);
   await click('#fit');
   await line(510,550,690,550); // #66
   await capture('02-human');
   await pass('human');
   await zoomAndPan(image);
+  const zoomed = await box(image);
   await expect(image,[red,red,blue,green,red,white]);
   await page.locator('textarea').fill('DELETE 65');
   await click('button[formaction$="/preview"]');
   assert.match(await page.innerText('[role=alert]'),/自己/);
   await preview('ERASE 50\nM 480,400\n\nDELETE 2\n\nPEN #7b3ff0 12 1\nM 1100,730\nQ 1150,730 1180,730');
+  const stillZoomed = await box(image);
+  for (const key of ['x','y','width','height']) assert.ok(Math.abs(zoomed[key]-stillZoomed[key]) < 1);
+  record('试画与纠错后仍保留小龙的缩放和位置', true);
   const firstCut = [red,red,blue,white,red,'7b3ff0'];
   await expect(image,firstCut);
   await pass('xiaolong');
@@ -264,6 +268,47 @@ try {
   assert.ok(Math.abs(facts.first[0]-430)<1 && Math.abs(facts.first[1]-400)<1 && Math.abs(facts.last[0]-770)<1);
   assert.deepEqual(facts.xiao,[['M',1100,730],['Q',1150,730,1180,730]]);
   record('回放读回笔序与坐标',facts);
+  await page.goto(app.url);
+  await page.selectOption('[name=size]','custom');
+  await page.fill('[name=width]','100');
+  await page.selectOption('[name=size]','portrait');
+  await page.fill('[name=title]','预设切换 · 独立验收');
+  await click('form .primary');
+  await loaded();
+  assert.deepEqual(await page.locator(draw).evaluate(el=>[el.width,el.height]),[1120,1600]);
+  record('先填无效自定义宽度，再改竖版', '1120 × 1600');
+  await page.setViewportSize({width:1350,height:900});
+  await page.goto(app.url);
+  await page.selectOption('[name=size]','custom');
+  await page.fill('[name=width]','400');
+  await page.fill('[name=height]','350');
+  await page.fill('[name=title]','半透明斜擦 · 独立验收');
+  await page.selectOption('[name=first_turn]','xiaolong');
+  await click('form .primary');
+  await preview('PEN #ff0000 12 0.6\nM 25,150\nL 350,150\n\nPEN #0000ff 12 0.4\nM 200,50\nL 200,250\n\nERASE 30\nM 100,150');
+  await click('.palette summary');
+  await click('#eyedrop');
+  await page.mouse.click(...await at(image,200,150));
+  assert.equal(await page.inputValue('#picker'),'#993da3');
+  await preview(await page.inputValue('textarea'));
+  await pass('xiaolong');
+  await page.selectOption('[name=width]','8');
+  await page.fill('[name=opacity]','0.37');
+  await line(30,160,350,145,4);
+  await click('[data-mode=erase]');
+  await line(170,150,210,220,4);
+  const alpha = await pixels(draw,[]);
+  await pass('human');
+  assert.deepEqual(await pixels(image,[]),alpha);
+  await preview('RESTORE 3\n\nDELETE 1\n\nRESTORE 7');
+  const restoredAlpha = await pixels(image,[]);
+  await pass('xiaolong',true);
+  assert.deepEqual(await pixels(image,[]),restoredAlpha);
+  await click('a[href*="/animate"]');
+  await page.waitForFunction(()=>document.querySelector('#replay-status').textContent.includes('8 / 8'));
+  assert.deepEqual(await pixels(replay,[]),restoredAlpha);
+  assert.deepEqual(await pixels(null,[],await png('#replay-export','09-alpha')),restoredAlpha);
+  record('半透明交叠、吸管、斜擦和跨轮恢复均与预览全像素一致', { alpha, restoredAlpha });
   assert.deepEqual(errors,[]);
   if (out) writeFileSync(join(out,'evidence.json'), JSON.stringify(logs,null,2));
 } catch (e) {

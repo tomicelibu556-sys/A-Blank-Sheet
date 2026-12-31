@@ -152,12 +152,12 @@ export function openStore({ filePath }) {
   }
 
   // The clock is deliberately outside the fingerprint. Retries receive the original snapshot.
-  function mutate(id, op, payload, now, write) {
+  function mutate(id, op, payload, now, write, retryPayload) {
     if (!isOperationId(op)) invalid('操作编号无效。');
     // Validate and serialize large strokes before locking. A malformed retry can
     // never match an accepted request, but its existing receipt still takes priority.
-    const hash = payload instanceof StoreError ? null :
-      createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const candidate = payload instanceof StoreError ? retryPayload : payload;
+    const hash = !candidate ? null : createHash('sha256').update(JSON.stringify(candidate)).digest('hex');
     return transaction(() => {
       const previous = id === null
         ? db.prepare("SELECT * FROM operations WHERE op_id=? AND action='createSheet'").get(op)
@@ -267,6 +267,14 @@ export function openStore({ filePath }) {
       if (!parsed.ok) error = new StoreError(422, parsed.error.code, parsed.error.message);
       else strokes = parsed.strokes;
     }
+    // v1 limited samples but not freehand stroke count. Recreate only the
+    // fingerprint of an oversized v1 retry. It can never enter the write path.
+    let retryPayload;
+    if (author === 'human' && error?.code === 'STROKE_COUNT' && strokes.length <= LIMITS.HUMAN_POINTS_PER_TURN &&
+        strokes.every(s => s?.kind === 'freehand' && s.erase === undefined && s.opacity === undefined)) {
+      retryPayload = { action, author, expected_revision, strokes: strokes.map(({kind,color,width,start_ms,points}) =>
+        ({kind,color,width,start_ms,points})) };
+    }
     const inks = error ? [] : strokes.map(s => JSON.stringify(s));
     return mutate(id, op_id, error ?? { action, author, expected_revision, strokes }, now, at => {
       const sheet = getSheet(id);
@@ -285,7 +293,7 @@ export function openStore({ filePath }) {
         current_turn=?,updated_at=?,finished_at=? WHERE id=?`)
         .run(turn, seq, finished ? 'finished' : 'active', finished ? null : next, at, finished ? at : null, id);
       return getSheet(id);
-    });
+    }, retryPayload);
   }
 
   return { createSheet, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,

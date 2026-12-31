@@ -95,7 +95,7 @@ export function renderHome({ sheets = [], csrf, op_id }) {
 <strong>${esc(s.title)}</strong><small>${done ? '已结画 · 回放' : who(s.current_turn) + '落笔'}　·　${esc(s.stroke_count)} 笔</small></a>`;
   });
   return page('画册', `<h1>一张白纸</h1>
-<form method="post" action="/sheets" class="row">${hidden({ csrf, op_id })}
+<form method="post" action="/sheets" class="row" novalidate>${hidden({ csrf, op_id })}
 <input aria-label="画名" name="title" placeholder="画名（可留空，最多 40 字）" size="28">
 <select name="first_turn" aria-label="先手"><option value="human">先生先画</option><option value="xiaolong">小龙先画</option></select>
 <select name="size" aria-label="纸张尺寸">${PAPERS.map(p => option(p.key, `${p.label} · ${p.width} × ${p.height}`)).join('')}<option value="custom">自定义</option></select>
@@ -172,7 +172,7 @@ function reference(strokes) {
   }).join('');
 }
 
-export function renderTurn({ sheet, csrf, op_id, dsl = '', guide = 'off', zoom = 1,
+export function renderTurn({ sheet, csrf, op_id, dsl = '', guide = 'off', zoom = 1, viewport = '',
   color = DEFAULT_STYLES.xiaolong.color, width = 3, opacity = 1, draft_id = '', preview = false, error, strokes = [], pending = [], integrity }) {
   const url = base(sheet);
   const view = (name, value, label, current) =>
@@ -180,7 +180,7 @@ export function renderTurn({ sheet, csrf, op_id, dsl = '', guide = 'off', zoom =
   const used = dsl.trim() ? dsl.trim().split(/\n\s*\n/).length : 0;
   const max = LIMITS.VECTOR_STROKES_PER_TURN;
   return page(sheet.title, heading(sheet, `<a id="expand" href="${url}/expand">扩展画纸</a><a href="${url}/finish">结画</a>`) +
-    `<form method="post" action="${url}/preview" id="turn-editor" autocomplete="off">${hidden({ csrf, op_id, expected_revision: sheet.revision, draft_id, guide, zoom })}
+    `<form method="post" action="${url}/preview" id="turn-editor" autocomplete="off">${hidden({ csrf, op_id, expected_revision: sheet.revision, draft_id, guide, zoom, viewport })}
 <div class="tools static-only">网格 ${GUIDES.map(g => view('guide', g, g === 'off' ? '关' : g, guide)).join('')}　缩放 ${ZOOMS.map(z => view('zoom', z, z + '×', zoom)).join('')}</div>
 <div class="tools"><strong>小龙落笔</strong><span class="spacer"></span>${viewTools(guide)}</div>
 ${paper(sheet, { guide, zoom, draft_id: preview ? draft_id : '' })}

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -255,4 +255,20 @@ test('试画和提交同样保护对方，跨轮擦除、整笔删除与恢复�
   assert.deepEqual(strokes.map(s => s.target ?? s.kind),
     ['freehand','freehand','vector',3,2,1,6,1,4,8]);
   assert.deepEqual(db.getFrame(id,2).strokes,strokes.slice(0,2));
+});
+
+test('升级后仅原样重试可取回 v1 的 65 笔回执，新请求仍受每轮 64 笔约束', t => {
+  const { db, connect } = fixture(t);
+  const { id } = db.createSheet();
+  const request = { ...human(id), strokes: Array(65).fill(dot) };
+  const { action, author, expected_revision, strokes } = request;
+  const payload = { action, author, expected_revision, strokes };
+  const hash = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  const sql = connect();
+  sql.prepare('INSERT INTO operations VALUES(?,?,?,?,?,?)').run(id,request.op_id,action,hash,
+    JSON.stringify({id,revision:1,stroke_count:65}),new Date().toISOString());
+  assert.equal(db.applyOperation(request).stroke_count,65);
+  assert.throws(()=>db.applyOperation({...request,strokes:Array(65).fill({...dot,width:3})}),error('OP_CONFLICT'));
+  assert.throws(()=>db.applyOperation({...request,op_id:randomUUID()}),error('STROKE_COUNT',422));
+  assert.equal(db.getSheet(id).revision,0);
 });
