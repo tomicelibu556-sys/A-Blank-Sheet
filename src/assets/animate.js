@@ -1,4 +1,6 @@
-import { paintStroke, whitePaper, savePng } from './draw.js';
+import { paintScene, paintStroke, whitePaper, savePng } from './draw.js';
+import { isEdit } from './scene.js';
+import { bindView } from './controls.js';
 
 export const compressPause = ms => Math.min(600, Math.max(0, ms));
 
@@ -35,7 +37,9 @@ export function buildTimeline(strokes) {
     if (i) clock += sameTurn && human ? compressPause(s.start_ms - lastEnd) : sameTurn ? 120 : 450;
     const start = clock;
     let duration, lut, times;
-    if (human) {
+    if (s.kind === 'delete' || s.kind === 'restore') {
+      duration = 160;
+    } else if (human) {
       let dt = 0, previous = 0;
       times = s.points.map(([, , sample]) => {
         dt += compressPause(sample - previous);
@@ -46,7 +50,7 @@ export function buildTimeline(strokes) {
       duration = Math.max(1, dt);
     } else {
       lut = buildArcLut(s);
-      duration = Math.max(1, lut.length / 0.32);
+      duration = Math.max(s.erase ? 100 : 1, lut.length / 0.32);
     }
     clock += duration;
     return { start, end: clock, duration, times, lut };
@@ -74,7 +78,7 @@ export async function bindReplay(canvas) {
   const status = control('status'), play = control('play'), progress = control('progress');
   const turn = control('turn'), speed = control('speed');
   const ctx = canvas.getContext('2d');
-  const cache = whitePaper(), ink = cache.getContext('2d');
+  const cache = whitePaper(canvas), ink = cache.getContext('2d');
   ctx.drawImage(cache, 0, 0);
   let data;
   try {
@@ -100,15 +104,23 @@ export async function bindReplay(canvas) {
     if (active) {
       const s = strokes[completed], elapsed = clock - item.start;
       const { lut, times, duration } = item;
-      const points = lut ? prefixAt(lut.points, lut.distances, lut.length * elapsed / duration)
-        : prefixAt(s.points, times, elapsed);
-      if (points.length) paintStroke(ctx, { ...s, kind: 'freehand', points });
+      if (lut || times) {
+        const points = lut ? prefixAt(lut.points, lut.distances, lut.length * elapsed / duration)
+          : prefixAt(s.points, times, elapsed);
+        if (points.length) {
+          const partial = { ...s, kind: 'freehand', commands: undefined, points };
+          if (s.erase) paintScene(ctx, [...strokes.slice(0, completed), partial], canvas);
+          else paintStroke(ctx, partial);
+        }
+      }
     }
     progress.value = completed;
     // During a pause between turns the last visible stroke still belongs to its author.
     const visible = strokes[active ? completed : completed - 1];
     const round = visible ? ` · 第 ${visible.turn_no} 轮 · ${visible.author === 'human' ? '先生' : '小龙'}` : ' · 白纸';
-    status.textContent = `${completed} / ${count} 笔${round}${active ? ' · 正在落笔' : ''}`;
+    const edit = visible?.erase ? '局部擦除' : visible?.kind === 'delete' ? '整笔删除'
+      : visible?.kind === 'restore' ? '恢复' : '';
+    status.textContent = `${completed} / ${count} 笔${round}${edit ? ' · ' + edit : active ? ' · 正在落笔' : ''}`;
     control('prev').disabled = !completed && !active;
     control('next').disabled = completed === count;
     play.disabled = !count;
@@ -120,16 +132,16 @@ export async function bindReplay(canvas) {
   }
   function commitNext() {
     // Replace the animated prefix with the exact original path once.
-    paintStroke(ink, strokes[completed++]);
+    const stroke = strokes[completed++];
+    if (isEdit(stroke)) paintScene(ink, strokes.slice(0, completed), cache);
+    else paintStroke(ink, stroke);
   }
   function seek(n) {
     pause();
-    if (n < completed) {
-      ink.fillStyle = '#fff';
-      ink.fillRect(0, 0, cache.width, cache.height);
-      completed = 0;
-    }
-    while (completed < n) commitNext();
+    if (n < completed || strokes.slice(completed, n).some(isEdit)) {
+      paintScene(ink, strokes.slice(0, n), cache);
+      completed = n;
+    } else while (completed < n) commitNext();
     clock = timeline[n - 1]?.end ?? 0;
     show();
   }
@@ -160,11 +172,14 @@ export async function bindReplay(canvas) {
     turn.selectedIndex = 0;
   };
   document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
-  control('export').onclick = () => savePng(strokes);
+  control('export').onclick = () => savePng(strokes, canvas);
   seek(Number(canvas.dataset.stroke));
 }
 
 if (typeof document !== 'undefined') {
   const canvas = document.getElementById('replay-canvas');
-  if (canvas) bindReplay(canvas);
+  if (canvas) {
+    bindView(canvas);
+    bindReplay(canvas);
+  }
 }

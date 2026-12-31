@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from '../src/server.mjs';
+import { LIMITS } from '../src/protocol.mjs';
 
 const meta = (site = 'same-origin',mode = 'navigate',dest = 'document') =>
   ({'sec-fetch-site':site,'sec-fetch-mode':mode,'sec-fetch-dest':dest});
@@ -164,7 +165,7 @@ test('草稿按会话隔离、网格与缩放保留试画、到期删除',async 
 test('浏览器提交的 CRLF 换行与编辑区采用相同的字符上限',async t=>{
   const {create,form,get} = await fixture(t);
   const {base,fields,cookie} = await create('xiaolong');
-  const full = dsl.padEnd(16384, ' ').replaceAll('\n','\r\n');
+  const full = dsl.padEnd(LIMITS.DSL_LENGTH, ' ').replaceAll('\n','\r\n');
   const draft = await form(base+'/preview',{...fields,dsl:full},303,cookie);
   await get(draft.location+'.svg',200,{...img,cookie});
   await form(base+'/preview',{...fields,dsl:full+' '},400,cookie);
@@ -217,7 +218,7 @@ test('先生原页确认仅结画，使用独立表单且不提交本轮笔迹',
   assert.deepEqual(JSON.parse((await get(replay,200,xhr)).text).strokes,[]);
 });
 
-for (const change of [{dsl:dsl+'\nL 9 9'},{color:'#2563eb'},{width:2}]) {
+for (const change of [{dsl:dsl+'\nL 9 9'},{color:'#2563eb'},{width:2},{opacity:.4}]) {
   test('视图变更立即作废旧预览 · '+Object.keys(change)[0],async t=>{
     const {create,get,form} = await fixture(t);
     const {base,fields,cookie} = await create('xiaolong');
@@ -289,4 +290,88 @@ test('全容量手绘提交后回放不丢采样，拒绝多出的第 50001 点'
   await api(s.human,body);
   const result = JSON.parse((await get(s.replay,200,xhr)).text);
   assert.deepEqual(result.strokes.map(s=>s.points),strokes.map(s=>s.points));
+});
+
+test('四种新纸、经典尺寸、手绘、网格与画册共享同一坐标范围', async t => {
+  const {get,form} = await fixture(t);
+  for (const [size,w,h] of [['landscape',1600,1120],['portrait',1120,1600],['square',1400,1400],
+    ['classic',1000,700],['custom',820,1500]]) {
+    const { fields } = await get('/');
+    const { location } = await form('/sheets',{...fields,size,width:820,height:1500});
+    const page = await get(location);
+    assert.ok(page.text.includes(`id="draw-canvas" width="${w}" height="${h}"`));
+    for (const suffix of ['canvas.svg?rev=0','guide.svg?step=100']) {
+      const svg = await get(location.replace(/draw$/,suffix),200,img);
+      assert.ok(svg.text.includes(`viewBox="0 0 ${w} ${h}"`));
+    }
+  }
+  const { fields } = await get('/');
+  for (const config of [{size:'unknown'},{size:'custom',width:8192,height:200},{size:'custom',width:512}])
+    await form('/sheets',{...fields,...config},400);
+});
+
+test('64 种颜色 × 24 段 Q，长表单、预览、交棒、结画与读回',async t=>{
+  const {create,get,form} = await fixture(t);
+  const {base,cookie,fields,replay} = await create('xiaolong');
+  const full = Array.from({length:64},(_,i) => 'PEN #' + (0x543210+i).toString(16) + ' ' +
+    [1,2,3,5,8,12][i%6] + ' ' + (i+1)/64 + '\r\nM 0,0' +
+    '\r\nQ 999.12345678901200,456.12345678901200 765.12345678901200,678.12345678901200'.repeat(24)).join('\r\n\r\n');
+  const payload = { ...fields,dsl:full };
+  assert.ok(new URLSearchParams(payload).toString().length > 131072);
+  await form(base+'/preview','a'.repeat(LIMITS.FORM_BODY_BYTES+1),413,cookie);
+  const pr = await form(base+'/preview',payload,303,cookie);
+  const d = await get(pr.location,200,{...meta(),cookie});
+  const integrity = d.text.match(/src="\/assets\/controls.js" integrity="(sha256-[^"]+)"/)[1];
+  assert.ok(d.headers['content-security-policy'].includes(`script-src '${integrity}'; connect-src 'none'`));
+  assert.doesNotMatch(d.text,/localStorage|sessionStorage/);
+  assert.match(d.text,/已用 64 笔 · 剩余 0 笔/);
+  const preview = (await get(pr.location+'.svg',200,{...img,cookie})).text;
+  assert.doesNotMatch((await get(base+'/canvas.svg?rev=0',200,img)).text,/#543210/);
+  await form(base+'/turn',{...d.fields,dsl:full,action:'commitAndFinish'},303,cookie);
+  const {strokes} = JSON.parse((await get(replay,200,xhr)).text);
+  assert.equal(strokes.length,64);
+  assert.equal(new Set(strokes.map(s=>s.color)).size,64);
+  assert.ok(strokes.every((s,i)=>s.commands.length===25 && s.opacity===(i+1)/64));
+  for (const path of ['/canvas.svg?rev=1','/frame.svg?stroke=64'])
+    assert.equal((await get(base+path,200,img)).text,preview);
+});
+
+test('扩纸需独立令牌，旧版试画无法交棒，不能删除或恢复对方，擦除试画使用完整画面',async t=>{
+  const {create,get,form,api} = await fixture(t);
+  const s = await create(), {base} = s;
+  await api(s.human,bodyFor(s.text));
+  const turn = await get(base+'/turn');
+  const {cookie} = turn;
+  const pr = await form(base+'/preview',{...turn.fields,dsl},303,cookie);
+  const d = await get(pr.location,200,{...meta(),cookie});
+  const expand = await get(base+'/expand');
+  const margins = {...expand.fields,left:200,right:100,top:50,bottom:150};
+  await form(base+'/expand',{...margins,csrf:turn.fields.csrf},403,cookie);
+  await form(base+'/expand',{...margins,author:'human'},409,cookie);
+  for(let i=0;i<2;++i) assert.equal((await form(base+'/expand',margins,303,cookie)).location,base+'/turn');
+  await get(pr.location+'.svg',409,{...img,cookie});
+  await form(base+'/turn',{...d.fields,dsl,action:'commitTurn'},409,cookie);
+  const fresh = await get(base+'/turn',200,{...meta(),cookie});
+  for(const raw of ['DELETE 1','RESTORE 1','M 0,0\nL 1301,900']) {
+    const bad = await form(base+'/preview',{...fresh.fields,dsl:raw},422,cookie);
+    assert.match(bad.text,/第 1 笔/);
+  }
+  const edit = 'PEN 湖蓝 8 0.5\nM 201,52\nL 1300,900\n\nERASE 25\nM 201,52';
+  const p = await form(base+'/preview',{...fresh.fields,dsl:edit},303,cookie);
+  const ready = await get(p.location,200,{...meta(),cookie});
+  const preview = (await get(p.location+'.svg',200,{...img,cookie})).text;
+  assert.match(preview,/viewBox="0 0 1300 900".*<mask .*translate\(200 50\).*#1b1f24.*#0891b2/);
+  await form(base+'/turn',{...ready.fields,dsl:edit,action:'commitTurn'},303,cookie);
+  const h = await get(base+'/draw');
+  assert.doesNotMatch(h.text,/start_ms|turn_no/);
+  assert.equal((await get(base+'/canvas.svg?rev=3',200,img)).text,preview);
+  for(const [kind,target] of [['delete',2],['restore',3]]) {
+    const denied = await api(s.human,{...bodyFor(h.text),strokes:[{kind,target}]},422);
+    assert.equal(denied.code,'INVALID_TARGET');
+  }
+  const body = {...bodyFor(h.text),action:'commitAndFinish',
+    strokes:[{kind:'freehand',erase:true,width:30,points:[[201,52,0]],start_ms:0}]};
+  await api(s.human,body);
+  assert.equal((await get(base+'/frame.svg?stroke=3',200,img)).text,preview);
+  await get(base+'/expand',409);
 });

@@ -1,18 +1,22 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isDraftId, isSheetId, isOperationId } from './protocol.mjs';
+import { CANVAS, DEFAULT_STYLES, GUIDES, ZOOMS, LIMITS, isStyle, isDraftId, isSheetId, isOperationId } from './protocol.mjs';
 import { parseTurnDsl } from './dsl.mjs';
-import { renderCanvasSvg, renderDraftSvg, renderGuideSvg } from './svg.mjs';
+import { renderCanvasSvg, renderGuideSvg } from './svg.mjs';
+import { appendTurn } from './assets/scene.js';
 import { openStore, StoreError } from './store.mjs';
 import * as html from './html.mjs';
 
-const assets = new Map(['draw', 'animate'].map(name => [
+const assets = new Map(['draw', 'animate', 'scene', 'controls'].map(name => [
   `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
 ]));
+// The form still works without JS. Only these exact local controls may run on
+// private forms. No network API, storage of drafts or inline scripts are needed.
+const integrity = 'sha256-' + createHash('sha256').update(assets.get('/assets/controls.js')).digest('base64');
 const policy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; ";
 const headers = {
   'Referrer-Policy': 'same-origin',
@@ -23,7 +27,8 @@ const headers = {
 function send(res, status, body, type = 'text/html', active = false) {
   res.writeHead(status, {
     ...headers, 'Content-Type': type + '; charset=utf-8',
-    'Content-Security-Policy': policy + (active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
+    'Content-Security-Policy': policy + (active === 'controls' ? `script-src '${integrity}'; connect-src 'none'`
+      : active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
     ...res.getHeaders(),
   });
   res.end(body);
@@ -81,7 +86,8 @@ async function readBody(req, origin, api) {
   if (mime !== (api ? 'application/json' : 'application/x-www-form-urlencoded')
       || params.length > 1 || (params.length && !/^charset\s*=\s*(utf-8|"utf-8")$/.test(params[0])))
     fail(415, 'CONTENT_TYPE', '请求类型无效。');
-  const max = api ? LIMITS.HUMAN_BODY_BYTES : LIMITS.FORM_BODY_BYTES;
+  const max = api ? LIMITS.HUMAN_BODY_BYTES :
+    /\/(view|preview|turn)$/.test(req.url) ? LIMITS.FORM_BODY_BYTES : 131072;
   const limit = () => fail(413, 'TOO_LARGE', '提交内容过大。');
   if (Number(req.headers['content-length']) > max) limit();
   let size = 0;
@@ -113,10 +119,22 @@ function viewInput(body) {
   // The textarea counts each newline once, even when the form sends CRLF.
   const dsl = (body.dsl ?? '').replace(/\r\n?/g, '\n');
   const width = integer(body.width ?? '3');
-  if (!GUIDES.includes(guide) || !ZOOMS.includes(zoom) || !isStyle({ color, width }) || dsl.length > LIMITS.DSL_LENGTH) fail();
-  return { guide, zoom, color, width, dsl };
+  const opacity = body.opacity === undefined ? 1 : Number(body.opacity);
+  if (!GUIDES.includes(guide) || !ZOOMS.includes(zoom) || !isStyle({ color, width, opacity })
+      || body.opacity?.trim() === '' || dsl.length > LIMITS.DSL_LENGTH) fail();
+  return { guide, zoom, color, width, opacity, dsl };
 }
-const matches = (a, b) => a && a.color === b.color && a.width === b.width && a.dsl === b.dsl;
+const matches = (a, b) => a && a.color === b.color && a.width === b.width && a.opacity === b.opacity && a.dsl === b.dsl;
+
+function paperSize(body) {
+  if (body.size && body.size !== 'custom') {
+    const chosen = html.PAPERS.find(p => p.key === body.size);
+    if (!chosen) fail();
+    return { width: chosen.width, height: chosen.height };
+  }
+  if (!body.size && body.width === undefined && body.height === undefined) return CANVAS;
+  return { width: integer(body.width), height: integer(body.height) };
+}
 
 export function createServer({
   host = '127.0.0.1', port = 4420, filePath, dbPath, dbFilePath,
@@ -162,6 +180,17 @@ export function createServer({
     redirect(res, `/s/${sheet.id}/d/${key}`);
   }
 
+  function currentFrame(sheet) {
+    const frame = store.getFrame(sheet.id);
+    if (frame.sheet.revision !== sheet.revision) stale();
+    return frame;
+  }
+  function editor(res, sheet, fields = {}, status = 200) {
+    const { strokes } = currentFrame(sheet);
+    return send(res, status, html.renderTurn({ ...config(sheet, 'xiaolong'), strokes, integrity, ...fields }),
+      'text/html', 'controls');
+  }
+
   function get(req, res, id, route, query) {
     const sheet = store.getSheet(id);
     const finished = sheet.status === 'finished';
@@ -174,7 +203,7 @@ export function createServer({
     }
     if (route === 'guide.svg') {
       if (!['100', '50'].includes(query.step)) fail();
-      return svg(res, renderGuideSvg({ step: Number(query.step) }));
+      return svg(res, renderGuideSvg({ step: Number(query.step), sheet }));
     }
     if (['replay', 'frame.svg', 'animate', 'api/replay'].includes(route)) {
       if (!finished) fail(409, 'NOT_FINISHED', '结画后才能回放。');
@@ -190,10 +219,14 @@ export function createServer({
       const author = route === 'draw' ? 'human' : 'xiaolong';
       if (author !== sheet.current_turn) return page(res, html.renderWaiting({ sheet, author }));
       if (route === 'draw') return page(res, html.renderDraw({
-        ...config(sheet, 'human'), finish: config(sheet, 'finish'),
+        ...config(sheet, 'human'), finish: config(sheet, 'finish'), strokes: currentFrame(sheet).strokes,
       }), true);
       session(req, res);
-      return page(res, html.renderTurn(config(sheet, 'xiaolong')));
+      return editor(res, sheet);
+    }
+    if (route === 'expand') {
+      if (finished) fail(409, 'FINISHED', '这幅画已完成。');
+      return page(res, html.renderExpand(config(sheet, 'expand')));
     }
     if (route === 'finish') {
       if (finished) fail(409, 'FINISHED', '这幅画已完成。');
@@ -206,17 +239,20 @@ export function createServer({
     if (d.revision !== sheet.revision) stale();
     if (draft[2]) {
       if (!d.strokes) missing();
-      return svg(res, renderDraftSvg(d));
+      const previous = currentFrame(sheet).strokes;
+      return svg(res, renderCanvasSvg({ sheet, strokes: appendTurn(previous, d.strokes, 'xiaolong') }));
     }
-    return page(res, html.renderTurn({ ...config(sheet, 'xiaolong'), ...d.input, draft_id: draft[1], preview: !!d.strokes }));
+    return editor(res, sheet, { ...d.input, draft_id: draft[1], preview: !!d.strokes,
+      pending: appendTurn([], d.strokes ?? [], 'xiaolong') });
   }
 
   function post(req, res, id, route, body) {
     const human = route === 'api/human-turn';
-    const author = human ? 'human' : route === 'finish' ? body.author : 'xiaolong';
+    const separate = route === 'finish' || route === 'expand';
+    const author = human ? 'human' : separate ? body.author : 'xiaolong';
     const revision = human ? body.expected_revision : integer(body.expected_revision);
     if (!Number.isSafeInteger(revision) || revision < 0 || !isOperationId(body.op_id)) fail();
-    const token = sign(id, route === 'finish' ? 'finish' : author, revision);
+    const token = sign(id, separate ? route : author, revision);
     if (!eq(body.csrf, token)) {
       // Refresh only on an authenticated-origin JSON request with a stale, well-formed token.
       if (human && typeof body.csrf === 'string' && /^[0-9a-f]{64}$/.test(body.csrf))
@@ -233,6 +269,12 @@ export function createServer({
     }
     if (human) return commit(body.action, body.strokes);
     if (route === 'finish') return commit('finish', []);
+    if (route === 'expand') {
+      const size = Object.fromEntries(['left','right','top','bottom'].map(key => [key, integer(body[key] ?? '0')]));
+      const expanded = store.expandSheet({ sheet_id: id, author, op_id: body.op_id, expected_revision: revision,
+        now: now(), ...size });
+      return redirect(res, `/s/${id}/${expanded.current_turn === 'human' ? 'draw' : 'turn'}`);
+    }
 
     res.setHeader('Referrer-Policy', 'origin');
     const sheet = store.getSheet(id);
@@ -245,11 +287,18 @@ export function createServer({
     if (route === 'turn' && unchanged && old.strokes) return commit(body.action, old.strokes);
     if (sheet.revision !== revision || sheet.current_turn !== 'xiaolong') stale();
     if (route === 'view') return saveDraft(res, sheet, owner, input, unchanged ? old.strokes : null);
-    const parsed = parseTurnDsl(input.dsl, input);
+    const parsed = parseTurnDsl(input.dsl, input, sheet);
     if (!parsed.ok || route === 'turn') {
       const e = parsed.error;
       const error = e ? `第 ${e.stroke_no} 笔，第 ${e.line} 行 · ${e.message}` : '内容已变更，请重新试画后确认。';
-      return send(res, 422, html.renderTurn({ ...config(sheet, 'xiaolong'), ...input, error }));
+      return editor(res, sheet, { ...input, error }, 422);
+    }
+    try {
+      store.validateEdits(id, 'xiaolong', parsed.strokes);
+    } catch (e) {
+      if (e instanceof StoreError && e.statusCode === 422)
+        return editor(res, sheet, { ...input, error: e.message }, 422);
+      throw e;
     }
     return saveDraft(res, sheet, owner, input, parsed.strokes);
   }
@@ -272,7 +321,8 @@ export function createServer({
     } else if (path === '/sheets') {
       if (!eq(body.csrf, sign('createSheet'))) expired();
       if (!isOperationId(body.op_id)) fail();
-      const sheet = store.createSheet({ title: body.title, first_turn: body.first_turn, op_id: body.op_id, now: now() });
+      const sheet = store.createSheet({ title: body.title, first_turn: body.first_turn, op_id: body.op_id,
+        ...paperSize(body), now: now() });
       return redirect(res, `/s/${sheet.id}/${sheet.current_turn === 'human' ? 'draw' : 'turn'}`);
     }
 
@@ -280,7 +330,7 @@ export function createServer({
     if (!match || !isSheetId(match[1]) || (!api && match[2].includes('/') && !match[2].startsWith('d/'))) missing();
     const [, id, suffix] = match, route = api ? 'api/' + suffix : suffix;
     if (isGet) return get(req, res, id, route, parameters(search));
-    if (!['view', 'preview', 'turn', 'finish', 'api/human-turn'].includes(route)) missing();
+    if (!['view', 'preview', 'turn', 'finish', 'expand', 'api/human-turn'].includes(route)) missing();
     return post(req, res, id, route, body);
   }
 

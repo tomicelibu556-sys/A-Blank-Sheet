@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { mapPoint, inBounds, pointerSamples, paintStroke, bindDraw, savePng } from '../src/assets/draw.js';
+import { mapPoint, inBounds, pointerSamples, hitStroke, paintStroke, bindDraw, savePng } from '../src/assets/draw.js';
 import { buildArcLut, buildTimeline, compressPause, prefixAt } from '../src/assets/animate.js';
+import { parseColor } from '../src/assets/controls.js';
+import { paintingRuns, appendTurn } from '../src/assets/scene.js';
 const q = {kind:'vector',commands:[['M',0,0],['Q',100,0,0,0]],color:'#6d4aff',width:3};
 
 test('缩放坐标映射与越界', () => {
@@ -224,4 +226,63 @@ test('动画从白纸播放，暂停、变速、拖动、单步、回合、后�
   controls.turn.onchange();
   assert.equal(controls.progress.value,1);
   assert.equal(controls.turn.selectedIndex,0);
+});
+
+test('自定义颜色支持六位 HEX、RGB，并拒绝越界输入',()=>{
+  for (const c of ['#4AE70C','74,231,12','rgb(74, 231, 12)']) assert.equal(parseColor(c),'#4ae70c');
+  for (const c of ['#ddd','0,0,256','3,-1,1','1.2,3,4']) assert.equal(parseColor(c),undefined);
+});
+
+test('缩放和平移后用实际纸张反算坐标，命中整笔删除仅限自己且未擦除的区域',()=>{
+  const large = {width:2100,height:1600}, rect = {left:-220,top:-160,width:1050,height:800};
+  assert.deepEqual(mapPoint({clientX:530,clientY:240},rect,large),[1500,800]);
+  assert.ok(inBounds([2100,1600],large));
+  const h = {kind:'freehand',points:[[1,1],[100,100]],width:5,clip:{x:1100,y:600,width:1000,height:700}};
+  const start = appendTurn([], [h], 'human');
+  const mixed = appendTurn(start,[q],'xiaolong');
+  assert.equal(hitStroke(mixed,[1150,650],0),1);
+  assert.equal(hitStroke(mixed,[50,50],0),undefined);
+  const erased = appendTurn(mixed,[{kind:'freehand',erase:true,width:20,points:[[1150,650]]}],'human');
+  assert.equal(hitStroke(erased,[1150,650],0),undefined);
+  assert.equal(hitStroke(erased,[1170,670],0),1);
+  const restored = appendTurn(erased,[{kind:'restore',target:3}],'human');
+  assert.equal(hitStroke(restored,[1150,650],0),1);
+  assert.equal(hitStroke(appendTurn(restored,[{kind:'delete',target:1}],'human'),[1150,650],0),undefined);
+});
+
+test('交错顺序、早先的两次橡皮、晚于橡皮的新笔和恢复共享同一合成规则',()=>{
+  const eraser = {...q,erase:true};
+  const a = appendTurn([], [q], 'xiaolong');
+  const b = appendTurn(a, [q], 'human');
+  const c = appendTurn(b, [eraser,q,eraser,q], 'xiaolong');
+  const d = appendTurn(c, [eraser], 'human');
+  function plan(strokes) {
+    return paintingRuns(strokes).map(r=>{
+      const cuts = [];
+      for(let m=r.mask;m;m=m.next) cuts.push(m.stroke.seq);
+      return [r.strokes.map(s=>s.seq),cuts];
+    });
+  }
+  assert.deepEqual(plan(d),[[[1],[3,5]],[[2],[7]],[[4],[5]],[[6],[]]]);
+  const e=appendTurn(d,[{kind:'restore',target:3},{kind:'delete',target:4}], 'xiaolong');
+  assert.deepEqual(plan(e),[[[1],[5]],[[2],[7]],[[6],[]]]);
+  const f=appendTurn(e,[{kind:'restore',target:7}],'human');
+  assert.deepEqual(plan(f),[[[1],[5]],[[2,6],[]]]);
+});
+
+test('先生实际可用 64 笔，撤销重做不丢笔，清空后可恢复',async t=>{
+  const {handlers,controls,requests,e}=drawFixture(t);
+  for(let i=0;i<65;i++) {
+    handlers.pointerdown({...e,timeStamp:i});
+    handlers.pointerup({...e,timeStamp:i,type:'pointerup'});
+  }
+  assert.match(controls['draw-status'].textContent,/已满/);
+  controls['draw-undo'].onclick();
+  controls['draw-redo'].onclick();
+  await controls['draw-submit'].onclick();
+  assert.equal(requests[0].strokes.length,64);
+  controls['draw-clear'].onclick();
+  for (let i=0;i<64;i++) controls['draw-redo'].onclick();
+  await controls['draw-submit'].onclick();
+  assert.deepEqual(requests[1].strokes,requests[0].strokes);
 });
