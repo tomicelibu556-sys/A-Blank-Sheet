@@ -187,7 +187,7 @@ await verify(async()=>{
   await hold('#turn-compare',async()=>assert.deepEqual(await pixels(canvas,[]),after));
   await enter(image);
   assert.equal(await page.locator('a[href$="/last"]').count(),1);
-  await click('a[href*="/animate"]');
+  await click('a.primary[href*="/animate"]');
   await loaded();
   const exported = await png('#replay-export','06-finished');
   assert.deepEqual(await pixels(replay,[]),final);

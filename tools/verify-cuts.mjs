@@ -163,7 +163,7 @@ await verify(async()=>{
     await page.goto(base+'/replay?stroke='+seq);
     assert.equal(await hash(image),expected,'正式 SVG #'+seq);
   }
-  await click('a[href*="/animate"]');
+  await click('a.primary[href*="/animate"]');
   await page.waitForFunction(()=>document.querySelector('#replay-status').textContent.includes('23 / 23'));
   for (const n of [...hashes.keys(),19,12,14,16,17,21,18,0,23]) {
     await page.fill('#replay-progress',String(n));

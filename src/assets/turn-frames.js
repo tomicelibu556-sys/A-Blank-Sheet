@@ -7,6 +7,10 @@ import { paintScene, paintStroke, whitePaper } from './paint.js';
 function paintData(ink) {
   const { width, cap, blur, opacity, color, erase, fill, clip } = ink;
   const out = { width, cap, blur };
+  if (ink.soft) {
+    const {x,y,radius,blur} = ink.soft;
+    out.soft = {x,y,radius,blur};
+  }
   if (erase) out.erase = true;
   else if (ink.noStroke || opacity === 0) out.noStroke = true;
   else Object.assign(out, { color, opacity });

@@ -1,0 +1,16 @@
+/* The reference is a private overlay, separate from both painting surfaces. */
+#reference-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+#reference-layer canvas{inset:auto;transform:translate(-50%,-50%)}
+#reference-tools{display:inline-flex}
+#reference-tools:has(#reference-toggle:not([hidden])) button:not(:last-child){border-top-right-radius:0;border-bottom-right-radius:0}
+#reference-tools button+button{margin-left:-1px;border-top-left-radius:0;border-bottom-left-radius:0}
+#reference-tools button:is(:hover,:focus-visible){z-index:1}
+#reference-options label{display:grid;grid-template-columns:4em minmax(0,1fr) 3.4em;margin:10px 0}
+#studio-tools #reference-options input{width:100%}
+#reference-options output{width:3.4em;text-align:right;font-variant-numeric:tabular-nums}
+#reference-panel small{display:block;line-height:1.55}
+#reference-message:not(:empty){margin-top:6px}
+.reference-moving:not(.moving),.reference-moving:not(.moving) #draw-canvas{cursor:move!important}
+.reference-moving :is(#tip,#detail-lens,#hover-note){visibility:hidden}
+main:has(#last-dialog[open]) #reference-layer{visibility:hidden}
+@media print{#reference-layer{display:none!important}}

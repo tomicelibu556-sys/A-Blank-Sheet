@@ -14,7 +14,8 @@ import { DB_VERSION, openStore, StoreError } from './store.mjs';
 import * as html from './html.mjs';
 
 const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'handles', 'drafts',
-  'turn-player', 'turn-frames', 'hold', 'turn-tools', 'window-guard', 'vault', 'private-draft'].map(name => [
+  'turn-player', 'turn-frames', 'hold', 'turn-tools', 'window-guard', 'vault', 'private-draft',
+  'movie', 'moments', 'symmetry', 'reference'].map(name => [
   `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
 ]));
 for (const name of ['dsl', 'protocol']) {
@@ -39,7 +40,7 @@ function send(res, status, body, type = 'text/html', active = false) {
   // only on this exact listener, with no fetch/XHR or inline scripts.
   const assetURL = path => 'http://127.0.0.1:'+res.socket.localPort+path;
   const imports = active === 'controls' ? [...assets.keys()]
-    .filter(path=>!['controls','draw','animate','turn-player','turn-frames'].some(name=>path==='/assets/'+name+'.js'))
+    .filter(path=>!['controls','draw','animate','turn-player','turn-frames','movie','moments'].some(name=>path==='/assets/'+name+'.js'))
     .map(assetURL).join(' ') : '';
   const framing = ['embedded','check'].includes(active) ? "frame-ancestors 'self'; " : "frame-ancestors 'none'; ";
   const frames = active === 'controls' || active === 'draw' ? "frame-src 'self'; " : '';
@@ -48,7 +49,7 @@ function send(res, status, body, type = 'text/html', active = false) {
     'Content-Security-Policy': policy + framing + frames + (active === 'controls' ? `script-src '${integrity}' ${imports}; connect-src 'none'`
       : active === 'check' ? "script-src 'none'; connect-src 'none'"
       : active === 'archive' ? `script-src ${['/assets/private-draft.js','/assets/vault.js','/assets/window-guard.js','/assets/drafts.js','/protocol.mjs'].map(assetURL).join(' ')}; connect-src 'none'`
-      : active === 'guard' ? `script-src ${['/assets/window-guard.js','/assets/drafts.js','/protocol.mjs'].map(assetURL).join(' ')}; connect-src 'none'`
+      : active === 'guard' ? `script-src ${['/assets/window-guard.js','/assets/drafts.js','/protocol.mjs','/assets/moments.js'].map(assetURL).join(' ')}; connect-src 'none'`
       : active ? "script-src 'self'; connect-src 'self'" : "script-src 'none'"),
     ...res.getHeaders(),
   });
@@ -291,10 +292,26 @@ export function createServer({
     if (route === 'last' || (last?.pending && ['draw','turn','expand','finish','replay','animate'].includes(route))) {
       const embedded = route === 'last' && query.embedded === '1';
       const token = sign(id, 'reveal', sheet.revision, last.turn_no);
-      return page(res, html.renderTurnPlayer({sheet, last, embedded, token}), embedded ? 'embedded' : true);
+      const notes = last.pending ? [] : store.strokeNotes(id,sheet.revision).filter(n=>n.seq>=last.first_seq);
+      return page(res, html.renderTurnPlayer({sheet, last, embedded, token, notes}), embedded ? 'embedded' : true);
     }
     if (last?.pending && ['canvas.svg','frame.svg','api/replay'].includes(route))
       fail(409, 'NOT_REVEALED', '请先从画册接棒。');
+    if (route === 'moment' || route === 'moment.svg') {
+      const seq = integer(query.stroke), revision = integer(query.rev);
+      const info = store.moment(id, seq, revision);
+      if (route === 'moment.svg') {
+        const frame = store.getFrame(id,seq);
+        if (frame.sheet.revision !== revision) stale();
+        return svg(res,renderCanvasSvg(frame));
+      }
+      const author = query.author ?? sheet.current_turn ?? (info.turn.author === 'human' ? 'xiaolong' : 'human');
+      if (!['human','xiaolong'].includes(author)) fail();
+      const op_id = randomUUID();
+      const token = (key,version)=>sign(id,'pin',seq,revision,author,key,version);
+      return page(res,html.renderMoment({...info,author,op_id,token,note_id:randomUUID(),
+        forkToken:finished ? sign(id,'fork',seq,revision,op_id) : null,notes:store.strokeNotes(id,revision,seq)}));
+    }
     if (route === 'drafts') {
       if (!['human','xiaolong'].includes(query.author)) fail();
       return page(res, html.renderDrafts({ sheet, author:query.author, studioId:store.studioId }), 'archive');
@@ -324,9 +341,10 @@ export function createServer({
         ? (route === 'animate' ? 0 : sheet.stroke_count) : integer(query.stroke);
       if (stroke > sheet.stroke_count) fail();
       if (route === 'frame.svg') return svg(res, renderCanvasSvg(store.getFrame(id, stroke)));
-      if (route === 'animate') return page(res, html.renderAnimate({ sheet, stroke }), true);
+      const notes = store.strokeNotes(id,sheet.revision);
+      if (route === 'animate') return page(res, html.renderAnimate({ sheet, stroke, notes }), true);
       const receipt = query.receipt === '1';
-      return page(res, html.renderReplay({ ...store.getReplay(id), stroke, receipt }), receipt ? 'guard' : false);
+      return page(res, html.renderReplay({ ...store.getReplay(id), stroke, receipt, notes }), 'guard');
     }
     if (route === 'draw' || route === 'turn') {
       const author = route === 'draw' ? 'human' : 'xiaolong';
@@ -361,6 +379,22 @@ export function createServer({
   }
 
   function post(req, res, id, route, body) {
+    if (route === 'fork') {
+      const seq = integer(body.stroke), revision = integer(body.revision);
+      const { op_id, title } = body;
+      if (!eq(body.fork_token,sign(id,'fork',seq,revision,op_id))) expired();
+      const created = store.forkSheet({sheet_id:id,seq,revision,title,op_id,now:now()});
+      const next = store.getSheet(created.id);
+      const dest = next.status === 'finished' ? 'replay' : next.current_turn === 'human' ? 'draw' : 'turn';
+      return redirect(res,`/s/${next.id}/${dest}`);
+    }
+    if (route === 'pin') {
+      const seq = integer(body.stroke), revision = integer(body.revision), version = integer(body.version);
+      const { author, note_id } = body;
+      if (!eq(body.pin_token,sign(id,'pin',seq,revision,author,note_id,version))) expired();
+      store.saveNote({sheet_id:id,seq,revision,author,note_id,version,text:body.text?.replace(/\r\n?/g,'\n'),now:now()});
+      return redirect(res,`/s/${id}/moment?stroke=${seq}&rev=${revision}&author=${author}#messages`);
+    }
     if (route === 'reveal') {
       const revision = integer(body.reveal_revision), turn_no = integer(body.reveal_turn);
       if (!eq(body.reveal_token, sign(id, 'reveal', revision, turn_no))) expired();
@@ -503,10 +537,12 @@ export function createServer({
     if (!match || !isSheetId(match[1]) || (!api && match[2].includes('/') && !match[2].startsWith('d/'))) missing();
     const [, id, suffix] = match, route = api ? 'api/' + suffix : suffix;
     if (isGet) return get(req, res, id, route, parameters(search));
-    if (!['view', 'preview', 'retire-preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'reveal', 'api/human-turn'].includes(route)) missing();
+    if (!['view', 'preview', 'retire-preview', 'turn', 'finish', 'expand', 'cover', 'notes', 'reveal', 'fork', 'pin', 'api/human-turn'].includes(route)) missing();
     try {
       return post(req, res, id, route, body);
     } catch (error) {
+      if (route === 'pin' && error instanceof StoreError && error.statusCode === 409)
+        return send(res,409,html.renderPinConflict(body.text));
       if (error instanceof StoreError && route === 'preview' && body.inlineCheck === '1'
           && header(req,'sec-fetch-dest') === 'iframe') {
         const reason = error.statusCode === 409 ? 'stale' : 'failed';

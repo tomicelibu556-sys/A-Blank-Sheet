@@ -2,6 +2,8 @@ import { resolveScene, paintLayers, visibleLayers, inverseCut } from './scene.js
 import { layerCovers } from './paint.js';
 import { BLENDS, isName } from '../protocol.mjs';
 import { bindCurveHandles } from './handles.js';
+import { bindSymmetry } from './symmetry.js';
+import { bindReference } from './reference.js';
 
 // All coordinates shown in the inspector are relative to the current paper.
 // The original samples and control points stay local to an earlier clip.
@@ -410,6 +412,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
   <span role="status" id="inspector-message" hidden></span>`;
   // Keep the zoom and coordinate readouts on a stable row as their text
   // changes. The handoff controls belong with the other paper operations.
+  const reference = bindReference({root,paper,size,view,open});
   const turnTools = byId('turn-tools');
   if (turnTools) byId('sheet-hint').before(turnTools);
   root.addEventListener('keydown', e => {
@@ -451,14 +454,30 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       return true;
     } catch (e) { notify(e.message); return false; }
   }
+  const symmetry = bindSymmetry({human,paper,size,view,current,canEdit,pathReady,busy,notify,submit,select,open,scene});
+  const panels = ['brush','selection','layers','reference','symmetry'];
+  let placeSpot;
+  function spotGuide() {
+    overlay.querySelector('circle')?.remove();
+    const details = byId('edit-soft');
+    if (!details?.open || panel.hidden) return;
+    const [x,y,r] = ['soft-x','soft-y','soft-radius'].map(id=>byId(id).valueAsNumber);
+    if (![x,y,r].every(Number.isFinite) || r<1 || r>1024) return;
+    const ring = document.createElementNS(overlay.namespaceURI,'circle');
+    for (const [key,val] of Object.entries({cx:x,cy:y,r,fill:'#6d4aff0d',stroke:'#6d4aff',
+      'stroke-dasharray':'5 4','vector-effect':'non-scaling-stroke'})) ring.setAttribute(key,val);
+    overlay.append(ring);
+  }
   function open(name) {
-    for (const id of ['brush','selection','layers']) {
+    placeSpot = undefined;
+    for (const id of panels) {
       const shown = id === name;
       byId(id+'-panel').hidden = !shown;
       byId(id+'-panel-button').ariaExpanded = String(shown);
     }
+    spotGuide();
   }
-  for (const name of ['brush','selection','layers']) {
+  for (const name of panels) {
     const toggle = byId(name+'-panel-button');
     toggle.setAttribute('aria-controls',name+'-panel');
     toggle.onclick = () => {
@@ -505,6 +524,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     const box = strokeBounds([s]);
     const coords = fillAxis(s.fill.type,box,brush.direction());
     if (s.fill.type !== 'linear' || coords[0] !== coords[2] || coords[1] !== coords[3]) s.fill.coords = coords;
+    return true;
   }
   bindPresets(author,size,brush,fullPen,notify);
   if (!human) byId('insert-brush').onclick = () => {
@@ -617,11 +637,18 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     if (!all.length || !all.every(canEdit)) return notify('请选择自己未锁定的笔迹。');
     return submit({kind:'edit', targets:all.map(s=>s.seq),patch});
   }
-  function pathReady() {
-    if (canReshape()) return true;
-    // Keep the parser's detailed line number and error visible.
-    notify('先等指令预览更新，或修正未完成的指令。',true);
-    return false;
+  function pathReady(applyingPath = false) {
+    if (!canReshape()) {
+      // Keep the parser's detailed line number and error visible.
+      notify('先等指令预览更新，或修正未完成的指令。',true);
+      return false;
+    }
+    const path = byId('selection-path');
+    if (!applyingPath && path?.dataset.changed && path.value !== pathText(current()[0])) {
+      notify('请先应用「修改路径」里的改动。',true);
+      return false;
+    }
+    return true;
   }
   const value = id => readNumber(byId(id));
   function transform(copy) {
@@ -659,6 +686,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     if (displayedAt === revision && all.length === 1 && first === displayed) return;
     displayed = all.length === 1 ? first : undefined;
     displayedAt = revision;
+    placeSpot = undefined;
     curves.sync(all.length === 1 && canEdit(first) ? first : null);
     props.replaceChildren();
     highlight(overlay,all);
@@ -680,7 +708,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       const paint = s.fill ? `${fillLabels[s.fill.type]} ${percent(s.fill.opacity)} ${s.fill.colors.join(' ')}` : '';
       const label = single ? '' : `#${s.seq} ${owner(s.author)} 第 ${s.turn_no} 轮`;
       item.textContent = [label,layerLabel(layerOf(s)),s.group && '组 '+s.group,line,
-        s.blur && '柔边 '+s.blur,paint].filter(Boolean).join(' · ');
+        s.blur && '柔边 '+s.blur,s.soft && '局部柔化 '+round(s.soft.blur),paint].filter(Boolean).join(' · ');
       info.append(item);
     }
     props.append(info);
@@ -690,6 +718,9 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       props.append(notice);
       return;
     }
+    const box = strokeBounds(all), soft = first.soft;
+    const sx = soft ? soft.x + (first.clip?.x ?? 0) : (box.left+box.right)/2;
+    const sy = soft ? soft.y + (first.clip?.y ?? 0) : (box.top+box.bottom)/2;
     props.insertAdjacentHTML('beforeend',`
       <div class="sheet-row"><select id="destination-layer" aria-label="目标图层"></select>${button('move-layer','移入图层')}</div>
       <details open><summary>移动与变换</summary>
@@ -705,6 +736,14 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
         ${appearanceMarkup('selected')}
         ${!single ? '<small>只会统一你改动的项目。</small>' : ''}
         <div class="sheet-row">${button('apply-appearance','应用样式')}</div>
+      </details>
+      <details id="edit-soft"><summary>局部柔化</summary>
+        <small>每一笔可调一处，只柔化所选笔迹。越靠近圆边，效果越轻。</small>
+        <div class="sheet-coords">
+          ${number('soft-x','中心 X',0,size.width,round(sx))}${number('soft-y','中心 Y',0,size.height,round(sy))}
+          ${number('soft-radius','半径',1,1024,soft?.radius ?? 100)}${number('soft-blur','强度',.25,48,soft?.blur ?? 8)}
+        </div>
+        <div class="sheet-row">${button('spot-center','在纸上定中心')}${button('apply-soft','柔化')}${button('clear-soft','移除')}</div>
       </details>
       <details><summary>组合</summary>
         <div class="sheet-row"><input id="group-name" maxlength="32" aria-label="组合名称" placeholder="组合名称">
@@ -722,6 +761,30 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     byId('move-layer').onclick = () => operation({layer:list.value});
     byId('apply-transform').onclick = () => transform(false);
     byId('copy-selection').onclick = () => transform(true);
+    const spot = byId('edit-soft');
+    spot.ontoggle = spot.oninput = spotGuide;
+    byId('spot-center').onclick = () => {
+      if (!pathReady()) return;
+      if (!picking) selectMode(true);
+      open();
+      notify('在画纸上轻点柔化中心，Esc 退出。');
+      placeSpot = (x,y)=>{
+        if (x<0 || y<0 || x>size.width || y>size.height) return notify('请点在画纸以内。');
+        byId('soft-x').value = round(x);
+        byId('soft-y').value = round(y);
+        byId('inspector-message').hidden = true;
+        open('selection');
+      };
+    };
+    byId('apply-soft').onclick = () => {
+      if (!pathReady()) return;
+      try {
+        const soft = { x:value('soft-x'),y:value('soft-y'),radius:value('soft-radius'),blur:value('soft-blur') };
+        if (operation({soft}) && byId('edit-soft')) byId('edit-soft').open = true;
+      } catch(e) { notify(e.message); }
+    };
+    byId('clear-soft').disabled = !all.some(s=>s.soft);
+    byId('clear-soft').onclick = () => pathReady() && operation({soft:null});
     byId('selected-color').value = first.color;
     byId('selected-width').value = first.width;
     const opacity = byId('selected-opacity');
@@ -760,7 +823,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       };
       path.oninput = () => { path.dataset.changed = 'yes'; };
       byId('apply-path').onclick = () => {
-        if (!pathReady()) return;
+        if (!pathReady(true)) return;
         try { operation(readPath(path.value,!!first.points,size)); }
         catch (e) { notify(e.message); }
       };
@@ -801,11 +864,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       return operation(patch);
     },
     allowed() {
-      if (busy() || !pathReady()) return false;
-      const path = byId('selection-path');
-      if (path?.dataset.changed && path.value !== pathText(current()[0]))
-        return notify('请先应用「修改路径」里的改动。',true);
-      return true;
+      return !busy() && pathReady();
     },
     changed(on) {
       if (on) {
@@ -874,10 +933,11 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     e.preventDefault();
     e.stopImmediatePropagation();
     if (busy()) return;
-    if (curves.begin(e)) return;
     const paperRect = paper.getBoundingClientRect();
     const sx = size.width/paperRect.width, sy = size.height/paperRect.height;
     const x = (e.clientX-paperRect.left)*sx, y = (e.clientY-paperRect.top)*sy;
+    if (placeSpot) return placeSpot(x,y);
+    if (curves.begin(e)) return;
     const s = hit([x,y], e.ctrlKey || e.metaKey ? author : undefined);
     if (curves.active() && s && selected.has(s.seq) && !e.shiftKey) return;
     if (!s) {
@@ -938,5 +998,6 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
   }
   selectMode(false);
   refresh();
-  return { style, fitFill, refresh, select, selecting:()=>picking, hit, snapshot, resume };
+  return { style, fitFill, refresh, select, selecting:()=>picking, hit, snapshot, resume,
+    symmetry:symmetry.axis, hasReference:reference.hasImage };
 }

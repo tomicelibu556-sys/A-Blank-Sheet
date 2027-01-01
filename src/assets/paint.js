@@ -1,5 +1,5 @@
 import { BLENDS } from '../protocol.mjs';
-import { paintLayers } from './scene.js';
+import { bounds, paintLayers } from './scene.js';
 
 function fillStyle(ctx, { type, coords, colors }) {
   if (type === 'solid') return colors[0];
@@ -11,6 +11,11 @@ function fillStyle(ctx, { type, coords, colors }) {
 }
 
 export function paintStroke(ctx, stroke) {
+  if (stroke.soft && !stroke.erase) return soften(ctx, stroke);
+  ink(ctx, stroke);
+}
+
+function ink(ctx, stroke) {
   if (stroke.clip) {
     const { x, y, width, height } = stroke.clip;
     ctx.save();
@@ -93,6 +98,59 @@ function buffer(canvas, size) {
   return canvas && canvas.width === size.width && canvas.height === size.height ? canvas : newPaper(size);
 }
 
+// Isolate this mark, including its existing fill, opacity and whole-pen blur.
+// A full-size source keeps diagonal antialiasing identical to the normal
+// brush. Only clear and copy its bounds, and blur just the local patch.
+let mark, patch;
+function soften(ctx, stroke) {
+  const { x, y, radius, blur } = stroke.soft;
+  const {x:dx=0, y:dy=0, width:paperWidth, height:paperHeight} = stroke.clip ?? ctx.canvas;
+  const rect = runBounds([stroke], ctx.canvas);
+  const [left,top,w,h] = rect;
+  const u = Math.max(left, dx, dx+Math.floor(x-radius));
+  const v = Math.max(top, dy, dy+Math.floor(y-radius));
+  const width = Math.min(left+w, dx+paperWidth, dx+Math.ceil(x+radius)) - u;
+  const height = Math.min(top+h, dy+paperHeight, dy+Math.ceil(y+radius)) - v;
+  if (width <= 0 || height <= 0) return ink(ctx, stroke);
+
+  mark = buffer(mark, ctx.canvas);
+  const src = mark.getContext('2d');
+  src.clearRect(...rect);
+  ink(src, stroke);
+  if (!patch || patch.width < width || patch.height < height)
+    patch = newPaper({width:Math.max(width,patch?.width ?? 0),height:Math.max(height,patch?.height ?? 0)});
+  const dst = patch.getContext('2d');
+  // Keep the blur's sampling grid independent of a larger previous patch.
+  dst.save();
+  dst.beginPath();
+  dst.rect(0,0,width,height);
+  dst.clip();
+  dst.clearRect(0,0,width,height);
+  dst.filter = `blur(${blur}px)`;
+  dst.drawImage(mark, ...rect, left-u, top-v, w, h);
+  dst.filter = 'none';
+
+  // Interpolate premultiplied RGBA. Overlaying these two pieces with
+  // source-over would thin even a solid colour in the transition ring.
+  const cx = x+dx-u, cy = y+dy-v;
+  const fade = dst.createRadialGradient(cx,cy,0,cx,cy,radius);
+  fade.addColorStop(.65, '#000');
+  fade.addColorStop(1, '#0000');
+  dst.fillStyle = fade;
+  dst.globalCompositeOperation = 'destination-in';
+  dst.fillRect(0,0,width,height);
+  dst.restore();
+  src.save();
+  src.translate(u,v);
+  src.fillStyle = fade;
+  src.globalCompositeOperation = 'destination-out';
+  src.fillRect(0,0,width,height);
+  src.globalCompositeOperation = 'lighter';
+  src.drawImage(patch,0,0,width,height,0,0,width,height);
+  src.restore();
+  ctx.drawImage(mark,...rect,...rect);
+}
+
 function ordinary(head) {
   while (head?.matrix) head = head.next;
   return head;
@@ -172,19 +230,11 @@ function alphaMask(head, size, cursors, rect, shared) {
 function runBounds(strokes, size) {
   let left = size.width, top = size.height, right = 0, bottom = 0;
   for (const s of strokes) {
-    const dx = s.clip?.x ?? 0, dy = s.clip?.y ?? 0;
-    const margin = s.width + (s.blur ?? 0) * 4 + 2;
-    const add = (x,y) => {
-      left = Math.min(left, x+dx-margin);
-      top = Math.min(top, y+dy-margin);
-      right = Math.max(right, x+dx+margin);
-      bottom = Math.max(bottom, y+dy+margin);
-    };
-    if (s.points) for (const [x,y] of s.points) add(x,y);
-    else for (const [op,x,y,u,v] of s.commands) {
-      add(x,y);
-      if (op === 'Q') add(u,v);
-    }
+    const b = bounds(s);
+    left = Math.min(left, b.left-2);
+    top = Math.min(top, b.top-2);
+    right = Math.max(right, b.right+2);
+    bottom = Math.max(bottom, b.bottom+2);
   }
   const x = Math.max(0, Math.floor(left)), y = Math.max(0, Math.floor(top));
   return [x,y,Math.min(size.width,Math.ceil(right))-x,Math.min(size.height,Math.ceil(bottom))-y];

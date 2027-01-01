@@ -2,6 +2,7 @@ import { appendTurn, editState, resolveScene, paintLayers, inverseCut } from './
 import { mapPoint, bindPalette, bindView, counter, readHistory } from './controls.js';
 import { newPaper, paintStroke, paintScene, savePng } from './paint.js';
 import { bindInspector, makeHitTest } from './inspector.js';
+import { reflectAcross, mirrorBrushFill } from './symmetry.js';
 import { tabDraft } from './drafts.js';
 import { bindPrivateDraft } from './private-draft.js';
 import { announceRevision, guardWindow } from './window-guard.js';
@@ -77,11 +78,11 @@ export function bindDraw(canvas, previous = [], tools = {}) {
   const finish = control('finish');
   const confirmFinish = control('finish-confirm');
   const cancelFinish = control('finish-cancel');
-  // One undo step can contain several COPY actions. Store the step boundaries
-  // in the private tab only; the server still receives ordinary actions.
+  // One undo step can contain a pair of paths or several COPY actions.
+  // Only the private tab knows the groups. The server receives ordinary actions.
   let steps = [], redo = [], strokes = [], history = previous;
   let { opId, csrf } = canvas.dataset;
-  let pointer = null, origin, total = 0, busy = false, frame, backing, cached;
+  let pointer = null, origin, total = 0, busy = false, frame, backing, cached, axis, reflect;
   let attempted = null, draftWarning = '', brushState, submitted = false;
   const locked = () => busy || pointer !== null;
   const scene = () => history;
@@ -164,7 +165,11 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     const id = pointer;
     pointer = null;
     if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
-    tools.fitFill?.(strokes.at(-1));
+    const group = steps.at(-1);
+    fitFills(group);
+    // Playback visits the two ordinary records in sequence. Allow the next
+    // gesture to start immediately, keeping all original sample intervals.
+    if (group.length === 2) origin -= group[0].points.at(-1)[2];
     persist();
     repaint(message);
   }
@@ -201,11 +206,24 @@ export function bindDraw(canvas, previous = [], tools = {}) {
     tools.remember?.(color);
     return { ...style, color, width };
   }
-  function renderStroke(s) {
-    tools.fitFill?.(s);
+  function fitFills([s,twin]) {
+    const previousCoords = s.fill?.coords;
+    const fitted = tools.fitFill?.(s);
+    if (!twin || !s.fill) return true;
+    const fill = mirrorBrushFill(s,axis,reflect,size,fitted);
+    if (!fill) {
+      s.fill.coords = previousCoords;
+      return false;
+    }
+    // appendTurn shares each fill object with the in-progress frame.
+    if (twin.fill) twin.fill.coords = fill.coords;
+    else twin.fill = fill;
+    return true;
+  }
+  function renderStroke(group) {
     if (!cached) return paintScene(ctx, history, canvas);
     ctx.drawImage(backing,0,0);
-    paintStroke(ctx,s);
+    for (const s of group) paintStroke(ctx,s);
   }
   canvas.addEventListener('pointerdown', event => {
     if (locked() || event.button !== 0) return;
@@ -223,15 +241,29 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       }
       if (total >= turnLimit) return refresh('本轮已达采样上限，请交棒。');
       style = pen();
+      axis = !style.erase && tools.symmetry?.();
     } catch (e) { return refresh(e.message); }
-    canvas.setPointerCapture(event.pointerId);
-    pointer = event.pointerId;
+    if (axis && total+2 > turnLimit) return refresh('剩余采样不足两笔，请关闭对称或先交棒。');
+    reflect = axis && reflectAcross(axis);
+    const other = reflect && reflect(...point);
+    if (other && !inBounds(other,size)) return refresh('镜像起点超出纸面，请移动对称轴或换个起点。');
     const last = strokes.findLast(s => s.points);
     const previousEnd = last ? last.start_ms + last.points.at(-1)[2] : 0;
-    if (!last) origin = event.timeStamp;
     // PointerEvent timestamps restart on reload. Continue at the previous
     // sampled end, without adding the time spent away from the paper.
-    origin ??= event.timeStamp - previousEnd;
+    const start = last ? origin ?? event.timeStamp - previousEnd : event.timeStamp;
+    const first = {kind:'freehand', ...style,
+      start_ms:Math.max(previousEnd,event.timeStamp-start),points:[[...point,0]]};
+    const group = [first];
+    if (other) {
+      const twin = {...first,points:[[...other,0]]};
+      delete twin.fill;
+      group.push(twin);
+    }
+    if (!fitFills(group)) return refresh('镜像渐变超出纸面，请调整渐变范围或对称轴。');
+    origin = start;
+    canvas.setPointerCapture(event.pointerId);
+    pointer = event.pointerId;
     // A translucent path must be blended only once, including where it doubles
     // back. A new mark on the flat paper goes above the cached scene. Layers
     // and erasers must instead be composed in their actual paint order.
@@ -241,29 +273,36 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       backing ??= newPaper(canvas);
       backing.getContext('2d').drawImage(canvas, 0, 0);
     }
-    add([{ kind:'freehand', ...style,
-      start_ms:Math.max(previousEnd,event.timeStamp-origin), points:[[...point,0]] }]);
-    renderStroke(strokes.at(-1));
-    refresh(style.erase ? '擦除中…' : '落笔中…');
-    if (total >= turnLimit) end('本轮已达采样上限，请交棒。');
+    add(group);
+    renderStroke(group);
+    refresh(other ? '对称落笔中…' : style.erase ? '擦除中…' : '落笔中…');
+    if (total+group.length > turnLimit) end('本轮已达采样上限，请交棒。');
   });
 
   function sample(event) {
     if (pointer !== event.pointerId) return;
     const rect = canvas.getBoundingClientRect();
-    const s = strokes.at(-1);
+    const group = steps.at(-1), [s,twin] = group;
     for (const e of pointerSamples(event)) {
       const [x, y] = mapPoint(e, rect, canvas);
       if (!inBounds([x, y], canvas)) return end();
       const [px, py, dt] = s.points.at(-1);
       if (event.type === 'pointerup' && s.points.length === 1 && x === px && y === py) continue;
-      s.points.push([x, y, Math.max(dt, e.timeStamp - origin - s.start_ms)]);
-      total++;
-      if (total >= turnLimit) return end('本轮已达采样上限，请交棒。');
+      const time = Math.max(dt, e.timeStamp - origin - s.start_ms);
+      if (twin) {
+        const other = reflect(x,y);
+        if (!inBounds(other,size)) return end('镜像到达纸边，两笔已一起收笔。');
+        twin.points.push([...other,time]);
+        history.at(-1).start_ms = twin.start_ms = s.start_ms+time;
+      }
+      s.points.push([x,y,time]);
+      total += group.length;
+      if (total+group.length > turnLimit) return end('本轮已达采样上限，请交棒。');
     }
     if (event.type === 'pointermove' && !frame) frame = requestAnimationFrame(() => {
       frame = null;
-      renderStroke(s);
+      fitFills(group);
+      renderStroke(group);
     });
   }
   canvas.addEventListener('pointermove', sample);
@@ -418,6 +457,7 @@ function setup(canvas) {
     mode: 'pen',
     remember: bindPalette(canvas),
     diameter: () => +diameter.value,
+    symmetry: () => inspector.symmetry(),
     style: erase => inspector.style(erase),
     fitFill: stroke => inspector.fitFill(stroke),
     hit: (...args) => inspector.hit(...args),

@@ -1,4 +1,5 @@
 import { BLENDS, CANVAS, DEFAULT_STYLES, LIMITS, inRange, isFill, isName, isSize, isStyle, resolveColor } from './protocol.mjs';
+import { mirrorVector } from './assets/symmetry.js';
 
 const inside = (x, y, canvas) => inRange(x, 0, canvas.width) && inRange(y, 0, canvas.height);
 const time = n => inRange(n, 0, Number.MAX_SAFE_INTEGER);
@@ -77,6 +78,15 @@ function appearance(s, canvas, editing = false) {
     invalid('GROUP', '组名无效。', 'group');
   if (!isStyle(editing ? { ...DEFAULT_STYLES.xiaolong, ...out } : out))
     invalid('STYLE', '颜色、线宽、笔端、不透明度或柔边无效。', 'pen');
+  if (s.soft !== undefined) {
+    if (editing && s.soft === null) out.soft = null;
+    else {
+      const { x,y,radius,blur } = s.soft ?? {};
+      if (!inside(x,y,canvas) || !inRange(radius,1,1024) || !inRange(blur,.25,48))
+        invalid('SOFTEN','局部柔化需纸内的中心、1–1024 的半径和 0.25–48 的强度。','soft');
+      out.soft = { x,y,radius,blur };
+    }
+  }
   if (s.fill !== undefined) {
     if (editing && s.fill === null) out.fill = null;
     else {
@@ -186,6 +196,8 @@ const pair = String.raw`(${number})(?:\s*,\s*|\s+)(${number})`;
 const single = new RegExp(`^([ML])\\s+${pair}$`);
 const curve = new RegExp(`^(Q)\\s+${pair}\\s+${pair}$`);
 const move = new RegExp(`^(MOVE|PIVOT)\\s+${pair}$`);
+const soften = new RegExp(`^SOFTEN\\s+${pair}\\s+(${number})\\s+(${number})$`);
+const mirror = new RegExp(`^MIRROR\\s+${pair}\\s+(${number})$`);
 const linear = new RegExp(`^LINEAR\\s+${pair}\\s+${pair}\\s+(${number})\\s+(.+)$`);
 const radial = new RegExp(`^RADIAL\\s+${pair}\\s+(${number})\\s+(${number})\\s+(.+)$`);
 const numeric = new RegExp(`^${number}$`);
@@ -208,7 +220,7 @@ function standalone(line) {
   return { kind: 'layer', layer, op, value };
 }
 
-function parseBlock(lines, first, style, fields) {
+function parseBlock(lines, first, style, fields, canvas) {
   const standaloneAction = standalone(lines[0]);
   if (standaloneAction) {
     if (lines.length > 1) invalid('SYNTAX', '整笔操作须单独成笔，请用空行分隔。', undefined, 1);
@@ -262,6 +274,14 @@ function parseBlock(lines, first, style, fields) {
         problem('PEN 后写色名或六位 HEX，可接 1–200 的线宽和 0–1 的不透明度。');
       put('pen', { color, ...(width === undefined ? {} : { width }), ...(opacity === undefined ? {} : { opacity }) });
       if (edit || style.noStroke) patch.noStroke = false;
+    } else if (op === 'MIRROR') {
+      if (edit) problem('MIRROR 只用于新画的一笔。');
+      const match = mirror.exec(line);
+      if (!match) problem('用 MIRROR 轴心X,轴心Y 角度，例如 MIRROR 500,350 90。');
+      const [,x,y,angle] = match.map(Number);
+      if (!inside(x,y,canvas) || !inRange(angle,-36000,36000))
+        problem('对称轴须经过纸内的点，角度须在 −36000 到 36000 度之间。');
+      put('mirror', { mirror:{x,y,angle} });
     } else if (op === 'ERASE' && args.length === 1 && /^\d+$/.test(args[0])) {
       put('erase', { erase: true, width: Number(args[0]) });
     } else if (op === 'FILL' && inRange(args.length, 1, 2)) {
@@ -281,6 +301,15 @@ function parseBlock(lines, first, style, fields) {
       put('cap', { cap: args[0] });
     else if (op === 'BLUR' && args.length === 1 && inRange(scalar(args[0]), 0, 48))
       put('blur', { blur: scalar(args[0]) });
+    else if (op === 'SOFTEN') {
+      if (edit && line === 'SOFTEN NONE') put('soft',{soft:null});
+      else {
+        const match = soften.exec(line);
+        if (!match) problem('用 SOFTEN 中心坐标 半径 强度，例如 SOFTEN 500,350 100 8。');
+        const [,x,y,radius,blur] = match.map(Number);
+        put('soft',{soft:{x,y,radius,blur}});
+      }
+    }
     else if (op === 'WIDTH' && args.length === 1 && inRange(scalar(args[0]), 1, 200))
       put('width', { width: scalar(args[0]) });
     else if (op === 'OPACITY' && args.length === 1 && inRange(scalar(args[0]), 0, 1))
@@ -317,8 +346,18 @@ export function parseTurnDsl(raw, style = DEFAULT_STYLES.xiaolong, canvas = CANV
     let end = i + 1;
     while (lines[end]) end++;
     try {
-      const parsed = parseBlock(lines.slice(i, end), first, style, fields);
-      strokes.push(normalize(parsed, true, canvas, budget));
+      const parsed = parseBlock(lines.slice(i, end), first, style, fields, canvas);
+      // MIRROR compiles one block to one ordinary path. Check both sides,
+      // preserving physical line numbers for control points and gradients.
+      let stroke = normalize(parsed, true, canvas, budget);
+      if (fields.has('mirror')) {
+        try { stroke = normalize(mirrorVector(stroke, parsed.mirror), true, canvas, budget); }
+        catch (e) {
+          if (e instanceof Invalid) e.message = '镜像后' + e.message;
+          throw e;
+        }
+      }
+      strokes.push(stroke);
       locations.push(first);
     } catch (e) { return report(e, strokes.length, first, fields); }
     i = end;
@@ -353,6 +392,8 @@ export function formatStyle(s, editing = false) {
   if (s.opacity !== undefined && (s.width === undefined || !penColor)) lines.push('OPACITY ' + s.opacity);
   if (s.cap !== undefined) lines.push('CAP ' + s.cap);
   if (s.blur !== undefined) lines.push('BLUR ' + s.blur);
+  if (s.soft === null) lines.push('SOFTEN NONE');
+  else if (s.soft) lines.push(`SOFTEN ${s.soft.x},${s.soft.y} ${s.soft.radius} ${s.soft.blur}`);
   if (s.fill === null) lines.push('FILL NONE');
   if (s.fill) {
     const { type, colors, opacity, coords: [x,y,a,b] } = s.fill;
@@ -378,6 +419,8 @@ export function formatAction(action) {
   if (editing) lines.push(kind.toUpperCase() + ' ' + targets.join(','));
   const head = formatStyle(s, editing);
   if (head) lines.push(head);
+  if (kind === 'vector' && s.mirror)
+    lines.push('MIRROR ' + s.mirror.x + ',' + s.mirror.y + ' ' + s.mirror.angle);
   if (s.scale !== undefined) lines.push('SCALE ' + s.scale);
   if (s.rotate !== undefined) lines.push('ROTATE ' + s.rotate);
   if (s.pivot) lines.push('PIVOT ' + s.pivot.join(','));

@@ -1,0 +1,25 @@
+/* The card is a sibling of the paper and never participates in export. */
+.moment-tray{font-size:14px;gap:12px;min-height:28px;margin:5px 0 0;flex-shrink:0}
+.moment-tray a,.from-paper a{color:#5c43ad;text-decoration:underline;text-underline-offset:3px}
+.moment-tray a[hidden],#moment-card[hidden],.quiet-replay .pin-mark{display:none}
+.moment-toggle{font-size:13px;color:#726e68;display:inline-flex;align-items:center;gap:4px}
+.moment-toggle input{accent-color:#6245be}
+#moment-card{position:absolute;bottom:15px;right:16px;max-height:38%;width:max-content;max-width:min(360px,90%);
+  padding:10px 16px;overflow:auto;overscroll-behavior:contain;background:#fffffff0;border:1px solid #dfdbd2;
+  border-radius:11px;box-shadow:0 3px 20px #422a1914;font-size:14px;z-index:5;text-align:left;cursor:auto}
+#moment-card small,.pin-mark{color:#655493;font-size:12px}
+#moment-card p,.moment-page article p{white-space:pre-wrap;overflow-wrap:anywhere;margin:3px 0 0}
+#moment-card article+article{border-top:1px solid #e8e5dc;margin-top:8px;padding-top:6px}
+.moment-page{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(290px,1fr);gap:clamp(18px,4vw,52px);margin:14px 0}
+.moment-page img{width:100%;max-height:75dvh;object-fit:contain;background:#ebeae5}
+.moment-page .journal{width:100%;margin:0;font-size:14px}
+.moment-page section{margin-bottom:24px}
+.moment-page h2{margin:0 0 12px}
+.moment-page #comment{border-top:1px solid #dedbd4;padding-top:20px}
+.moment-page textarea{margin:8px 0}
+.moment-page form input{flex:1;min-width:140px}
+.moment-page :target h2{color:#6245be}
+.from-paper{display:block;overflow-wrap:anywhere}
+@media(max-width:760px){.moment-page{grid-template-columns:1fr}.moment-page img{max-height:44dvh}.moment-tray{gap:6px 12px}}
+@media(prefers-reduced-motion:no-preference){#moment-card{animation:note-arrive .2s ease-out}}
+@keyframes note-arrive{from{opacity:0;transform:translateY(4px)}}

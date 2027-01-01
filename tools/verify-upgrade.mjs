@@ -50,7 +50,7 @@ await verify(async()=>{
     const copy=readdirSync(join(root,'backups')).find(n=>n.endsWith('.sqlite'));
     assert.deepEqual(query(join(root,'backups',copy)),original);
     const migrated=query(filePath);
-    assert.equal(migrated.version,6);
+    assert.equal(migrated.version,7);
     assert.deepEqual(migrated.tables,original.tables);
     const db=openStore({filePath});
     try {
@@ -124,9 +124,9 @@ async function checkV4() {
     }
     const original=rows(filePath,4);
     await app.start();
-    const backup=readdirSync(join(root,'backups')).find(name=>name.startsWith('before-v6-') && name.endsWith('.sqlite'));
+    const backup=readdirSync(join(root,'backups')).find(name=>name.startsWith('before-v7-') && name.endsWith('.sqlite'));
     assert.deepEqual(rows(join(root,'backups',backup),4),original);
-    assert.deepEqual(rows(filePath,6),original);
+    assert.deepEqual(rows(filePath,7),original);
     const current=openStore({filePath});
     try {
       assert.deepEqual(current.getFrame(id),before);
@@ -151,7 +151,7 @@ async function checkV4() {
     assert.equal((await pixels(image,[])).hash,originalPixels.hash);
     await page.goto(base+'/replay?stroke=7');
     assert.equal((await pixels(image,[])).hash,moved.hash);
-    record('真实 v4 旧版九表、备份、重试回执、历史像素不变，旧程序拒读 v6，新编辑保留旧缺口',
+    record('真实 v4 旧版九表、备份、重试回执、历史像素不变，旧程序拒读 v7，新编辑保留旧缺口',
       {before:originalPixels.hash,after:moved.hash});
   } finally {
     await app.close();

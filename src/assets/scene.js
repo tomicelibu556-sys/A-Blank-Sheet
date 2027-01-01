@@ -1,4 +1,4 @@
-import { BLENDS, inRange, isName, isStyle, LIMITS } from '../protocol.mjs';
+import { BLENDS, inRange, isName, isSoft, isStyle, LIMITS } from '../protocol.mjs';
 
 // Only mark newly normalized operations. Existing events keep their original
 // paper-relative erasers, including old copies that started with no cuts.
@@ -30,6 +30,8 @@ function coordinates(s, visit) {
 }
 
 function checkShape(s, size, seq) {
+  if (s.soft !== undefined && (s.erase || !isSoft(s.soft)))
+    reject(seq,'局部柔化缩放后半径须为 1–1024，强度须为 0.25–48。');
   if (s.erase ? !inRange(s.width, 1, LIMITS.ERASER_MAX) : !isStyle(s) || (s.noStroke && !s.fill))
     reject(seq, '画笔、填色或缩放后的线宽、柔边和渐变半径无效。');
   if (s.group !== undefined && (!isName(s.group) || s.group === 'NONE')) reject(seq, '组合名称无效。');
@@ -75,6 +77,7 @@ function localize(ink, event, patch) {
     const shift = (x,y) => [x+dx, y+dy];
     if (!patch.commands && !patch.points) mapPath(s,shift);
     if (patch.fill === undefined) mapFill(s,shift,1);
+    if (patch.soft === undefined) mapSoft(s,shift,1);
   }
   if (patch.fill) s.fill = patch.fill;
   return s;
@@ -96,6 +99,12 @@ function mapFill(s, xy, factor) {
   }
 }
 
+function mapSoft(s,xy,factor) {
+  if (!s.soft) return;
+  const [x,y] = xy(s.soft.x,s.soft.y);
+  s.soft = { x,y,radius:s.soft.radius*factor,blur:s.soft.blur*factor };
+}
+
 function center(shapes) {
   let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
   for (const s of shapes) coordinates(s, (x,y) => {
@@ -109,9 +118,9 @@ function center(shapes) {
 
 // Include control points, square caps and the blur halo. An unrelated eraser
 // should never travel out of a hidden layer alongside a copied mark.
-function bounds(s) {
+export function bounds(s) {
   const {x=0,y=0} = s.clip ?? {};
-  const r = s.width*(s.cap === 'square' ? Math.SQRT1_2 : .5) + (s.blur ?? 0)*4;
+  const r = s.width*(s.cap === 'square' ? Math.SQRT1_2 : .5) + ((s.blur ?? 0)+(s.soft?.blur ?? 0))*4;
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
   coordinates(s,(a,b) => {
     left = Math.min(left,a);
@@ -155,6 +164,16 @@ function revise(event, originals, size) {
   const transform = dx || dy || scale !== 1 || rotate;
   const rebase = transform || patch.points || patch.commands || patch.fill?.coords?.length;
   const shapes = originals.map(s => rebase ? localize(s, event, patch) : { ...s });
+  // A style-only change must not uncover the clipped edges of an older paper.
+  for (const s of shapes) {
+    if (patch.soft === null) delete s.soft;
+    else if (patch.soft) {
+      s.soft = patch.soft;
+      const dx = (event.clip?.x ?? 0) - (s.clip?.x ?? 0);
+      const dy = (event.clip?.y ?? 0) - (s.clip?.y ?? 0);
+      if (dx || dy) mapSoft(s,(x,y)=>[x+dx,y+dy],1);
+    }
+  }
   let matrix;
   if (transform) {
     const [cx,cy] = pivot ?? ((scale !== 1 || rotate) ? center(shapes) : [0,0]);
@@ -172,6 +191,7 @@ function revise(event, originals, size) {
     for (const s of shapes) {
       mapPath(s,xy);
       mapFill(s,xy,scale);
+      mapSoft(s,xy,scale);
       s.width *= scale;
       if (s.blur) s.blur *= scale;
     }

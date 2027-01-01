@@ -1,6 +1,7 @@
 import { paintScene, paintStroke, whitePaper, savePng } from './paint.js';
 import { isEdit } from './scene.js';
 import { bindView } from './controls.js';
+import { bindMoments } from './moments.js';
 
 export const compressPause = ms => Math.min(600, Math.max(0, ms));
 
@@ -83,28 +84,30 @@ export function vectorPrefix(commands, distances, fraction) {
   return prefix;
 }
 
-export function buildTimeline(strokes) {
+export function buildTimeline(strokes, { skipPauses = true } = {}) {
+  const pause = skipPauses ? compressPause : ms => Math.max(0,ms);
   let clock = 0, lastEnd;
   return strokes.map((s, i) => {
     const human = s.kind === 'freehand';
     const sameTurn = i > 0 && s.turn_no === strokes[i - 1].turn_no;
     if (!sameTurn) lastEnd = undefined;
     if (i) clock += human && lastEnd !== undefined && Number.isFinite(s.start_ms)
-      ? compressPause(s.start_ms - lastEnd) : sameTurn ? 120 : 450;
+      ? pause(s.start_ms - lastEnd) : sameTurn ? 120 : 450;
     const start = clock;
     let duration, distances, times;
     if (s.kind !== 'freehand' && s.kind !== 'vector') {
       duration = 160;
-    } else if (s.noStroke && s.fill) {
+    } else if (!human && s.noStroke && s.fill) {
       duration = 320;
     } else if (human) {
       let dt = 0, previous = 0;
       times = s.points.map(([, , sample = previous]) => {
-        dt += compressPause(sample - previous);
+        dt += pause(sample - previous);
         previous = sample;
         return dt;
       });
-      duration = Math.max(1, dt);
+      // Filled contours fade in over the actual recorded drawing time.
+      duration = Math.max(s.noStroke && s.fill ? 320 : 1, dt);
     } else {
       distances = vectorDistances(s);
       duration = Math.max(s.erase ? 100 : 1, distances.at(-1) / 0.32);
@@ -126,41 +129,28 @@ export function prefixAt(points, keys, value) {
   return result;
 }
 
-export async function bindReplay(canvas) {
-  const control = name => document.getElementById('replay-' + name);
-  const status = control('status'), play = control('play'), progress = control('progress');
-  const turn = control('turn'), speed = control('speed');
+// The player and video export each own a cache. Only the committed strokes
+// and their timing are shared, never the page, zoom, overlays or playhead.
+export function createReplayPainter(canvas, strokes) {
   const ctx = canvas.getContext('2d');
   const cache = whitePaper(canvas), ink = cache.getContext('2d');
-  ctx.drawImage(cache, 0, 0);
-  let data;
-  try {
-    const response = await fetch(`/api/sheets/${canvas.dataset.sheetId}/replay`);
-    if (!response.ok) throw new Error();
-    data = await response.json();
-  } catch {
-    status.textContent = '读取失败，请刷新画纸。';
-    return;
-  }
-  const { strokes, turns } = data;
-  const timeline = buildTimeline(strokes);
-  const count = strokes.length;
+  let painted = 0;
   let top = { name:'base', author:null, canOverlay:true };
   function canOverlay(s) {
     return !isEdit(s) && (s.layer ?? 'base') === top.name && top.canOverlay
       && (top.author === null || s.author === top.author);
   }
-  let completed = 0, clock = 0, previous, frame = null;
-  turn.add(new Option('跳到回合', ''));
-  for (const t of turns)
-    turn.add(new Option(`第 ${t.turn_no} 轮 · ${t.author === 'human' ? '先生' : '小龙'}`, t.first_seq - 1));
-
-  function show() {
+  function render(completed, item, elapsed = 0) {
+    // When playback skips several operations, recompose just the visible frame.
+    if (completed !== painted) {
+      if (completed < painted || !strokes.slice(painted, completed).every(canOverlay)) {
+        top = paintScene(ink, strokes.slice(0, completed), cache);
+        painted = completed;
+      } else while (painted < completed) paintStroke(ink, strokes[painted++]);
+    }
     ctx.drawImage(cache, 0, 0);
-    const item = timeline[completed];
-    const active = item && clock > item.start;
-    if (active) {
-      const s = strokes[completed], elapsed = clock - item.start;
+    if (item && elapsed > 0) {
+      const s = strokes[completed];
       const { distances, times, duration } = item;
       const fraction = elapsed/duration;
       let partial;
@@ -177,7 +167,39 @@ export async function bindReplay(canvas) {
         else paintScene(ctx,[...strokes.slice(0,completed),partial],canvas);
       }
     }
+  }
+  return { render, dispose() { cache.width = 0; } };
+}
+
+export async function bindReplay(canvas) {
+  const control = name => document.getElementById('replay-' + name);
+  const status = control('status'), play = control('play'), progress = control('progress');
+  const turn = control('turn'), speed = control('speed');
+  let data;
+  try {
+    const response = await fetch(`/api/sheets/${canvas.dataset.sheetId}/replay`);
+    if (!response.ok) throw new Error();
+    data = await response.json();
+  } catch {
+    status.textContent = '读取失败，请刷新画纸。';
+    return;
+  }
+  const { strokes, turns } = data;
+  const timeline = buildTimeline(strokes);
+  const painter = createReplayPainter(canvas, strokes);
+  const moments = bindMoments(pause);
+  const count = strokes.length;
+  let completed = 0, clock = 0, previous, frame = null;
+  turn.add(new Option('跳到回合', ''));
+  for (const t of turns)
+    turn.add(new Option(`第 ${t.turn_no} 轮 · ${t.author === 'human' ? '先生' : '小龙'}`, t.first_seq - 1));
+
+  function show(playing=false) {
+    const item = timeline[completed];
+    const active = item && clock > item.start;
+    painter.render(completed,item,active ? clock-item.start : 0);
     progress.value = completed;
+    moments.show(completed, !!active, playing);
     // During a pause between turns the last visible stroke still belongs to its author.
     const visible = strokes[active ? completed : completed - 1];
     const round = visible ? ` · 第 ${visible.turn_no} 轮 · ${visible.author === 'human' ? '先生' : '小龙'}` : ' · 白纸';
@@ -194,27 +216,17 @@ export async function bindReplay(canvas) {
     frame = null;
     play.textContent = '播放';
   }
-  function paintThrough(n) {
-    if (n === completed) return;
-    // When playback skips several operations, recompose just the visible frame.
-    if (n < completed || !strokes.slice(completed, n).every(canOverlay)) {
-      top = paintScene(ink, strokes.slice(0, n), cache);
-      completed = n;
-    } else while (completed < n) paintStroke(ink, strokes[completed++]);
-  }
   function seek(n) {
     pause();
-    paintThrough(n);
+    completed = n;
     clock = timeline[n - 1]?.end ?? 0;
     show();
   }
   function tick(now) {
     clock += Math.max(0, now - previous) * Number(speed.value);
     previous = now;
-    let n = completed;
-    while (n < count && clock >= timeline[n].end) n++;
-    paintThrough(n);
-    show();
+    while (completed < count && clock >= timeline[completed].end) completed++;
+    show(true);
     if (completed === count) pause();
     else frame = requestAnimationFrame(tick);
   }
@@ -239,6 +251,16 @@ export async function bindReplay(canvas) {
   document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
   control('export').onclick = () => savePng(strokes, canvas);
   seek(Number(canvas.dataset.stroke));
+  const movie = control('movie');
+  if (movie?.addEventListener) {
+    const { width, height } = canvas;
+    try {
+      const { bindMovie } = await import('./movie.js');
+      bindMovie(movie, { width, height, strokes, timeline, speed, pause });
+    } catch {
+      movie.textContent = '视频工具未加载，请刷新';
+    }
+  }
 }
 
 if (typeof document !== 'undefined') {

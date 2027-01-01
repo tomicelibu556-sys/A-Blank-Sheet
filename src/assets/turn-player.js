@@ -2,13 +2,14 @@ import './window-guard.js';
 import { bindView } from './controls.js';
 import { bindHold } from './hold.js';
 import { createTurnFrames } from './turn-frames.js';
+import { bindMoments } from './moments.js';
 
 // Keep the image on the page until a deliberate action. While a slow request
 // is in flight, a later seek or skip replaces the earlier play request.
 export function turnPlayer(load, update) {
   let frames, pending, intent, animation, previous;
   let completed = 0, elapsed = 0, speed = 1;
-  const report = state => update({ state, completed, count: frames?.count }, elapsed);
+  const report = (state,playing=false) => update({ state, completed, count: frames?.count }, elapsed, playing);
   function stop() {
     if (animation !== undefined) cancelAnimationFrame(animation);
     animation = previous = undefined;
@@ -19,7 +20,7 @@ export function turnPlayer(load, update) {
     const fraction = end ? 0 : elapsed / frames.duration(completed);
     frames.render(completed, fraction);
     if (playing && !end) animation = requestAnimationFrame(tick);
-    report(end ? 'end' : playing ? 'playing' : 'paused');
+    report(end ? 'end' : playing ? 'playing' : 'paused', playing);
   }
 
   function tick(time) {
@@ -130,7 +131,7 @@ function bindPlayer(root) {
   }
 
   let lastState, lastStep, lastDrawing;
-  function update({ state, completed, count }, elapsed) {
+  function update({ state, completed, count }, elapsed, playing) {
     const drawing = state === 'playing' || (state === 'paused' && elapsed > 0);
     const current = drawing ? completed + 1 : completed;
     if (lastState === state && lastStep === current && lastDrawing === drawing) return;
@@ -157,6 +158,7 @@ function bindPlayer(root) {
       count ? (drawing ? '第 ' : '') + current + ' / ' + count + ' 笔' : '本轮没有落笔';
     status.textContent = label;
     progress.setAttribute('aria-valuetext', label);
+    moments.show(comparing || stale || failed ? 0 : completed, !!elapsed && drawing, playing);
     progress.disabled = stale || count === 0;
     if (count !== undefined) progress.max = String(count);
     if (!loading) progress.value = String(completed);
@@ -166,6 +168,7 @@ function bindPlayer(root) {
     }
   }
 
+  const moments = bindMoments(()=>player.pause());
   const player = turnPlayer(load, update);
   const release = bindHold(compare, held => player.compare(held));
   play.onclick = () => { release(); player.toggle(); };

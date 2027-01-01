@@ -61,10 +61,13 @@ export function isFill(fill) {
   if (type === 'linear') return coords.length === 4 && (coords[0] !== coords[2] || coords[1] !== coords[3]);
   return type === 'radial' && coords.length === 3 && coords[2] > 0 && coords[2] <= 8192;
 }
+export const isSoft = s => inRange(s?.x,-16384,16384) && inRange(s.y,-16384,16384)
+  && inRange(s.radius,1,1024) && inRange(s.blur,.25,48);
 export const isStyle = style => hex(style?.color) && inRange(style.width, 1, 200)
   && (style.opacity === undefined || inRange(style.opacity, 0, 1))
   && (style.cap === undefined || ['round','butt','square'].includes(style.cap))
   && (style.blur === undefined || inRange(style.blur, 0, 48))
+  && (style.soft === undefined || isSoft(style.soft))
   && (style.closed === undefined || typeof style.closed === 'boolean')
   && (style.noStroke === undefined || typeof style.noStroke === 'boolean')
   && (style.fill === undefined || isFill(style.fill));

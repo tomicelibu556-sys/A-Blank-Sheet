@@ -29,16 +29,16 @@ const human = sheet_id => ({sheet_id, op_id:randomUUID(), action:'commitTurn', e
   author:'human', strokes:[dot,dot], now:1000});
 const error = (code, statusCode = 409) => e => e instanceof StoreError && e.code === code && e.statusCode === statusCode;
 
-test('SQLite 初始化版本、WAL、十张 STRICT 表与索引', t => {
+test('SQLite 初始化版本、WAL、十二张 STRICT 表与索引', t => {
   const { filePath } = fixture(t);
   const sql = new DatabaseSync(filePath);
   try {
-    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,6);
+    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,7);
     assert.equal(sql.prepare('PRAGMA journal_mode').get().journal_mode,'wal');
     assert.deepEqual(sql.prepare('PRAGMA table_list').all().filter(r=>r.strict).map(r=>r.name).sort(),
-      ['covers','notes','operations','paper_sizes','sheets','strokes','studio','turns','unseen_turns','watch_settings']);
+      ['covers','notes','operations','origins','paper_sizes','sheets','stroke_notes','strokes','studio','turns','unseen_turns','watch_settings']);
     assert.equal(sql.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name IN ('operations_create_once','sheets_album')").get().n,2);
-    for (const v of [7,0]) {
+    for (const v of [8,0]) {
       sql.exec('PRAGMA user_version=' + v);
       assert.throws(()=>openStore({filePath}),error('DB_VERSION',500));
     }
@@ -131,14 +131,14 @@ test('v1 迁移只新增表，旧画作、原始采样和旧回执不重写，�
   const frame = db.getFrame(sheet.id);
   const sql = connect();
   // Recreate v1 on this test database. Its four tables use the same schema.
-  sql.exec(`DROP TABLE studio; DROP TABLE unseen_turns; DROP TABLE watch_settings; DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
+  sql.exec(`DROP TABLE stroke_notes; DROP TABLE origins; DROP TABLE studio; DROP TABLE unseen_turns; DROP TABLE watch_settings; DROP TABLE paper_sizes; DROP TABLE notes; DROP TABLE covers;
     UPDATE operations SET receipt=json_remove(receipt,'$.width','$.height');
     PRAGMA user_version=1;`);
   const rows = () => ['sheets','turns','strokes','operations'].map(table =>
     sql.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
   const before = rows();
   const upgraded = connect(openStore);
-  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,6);
+  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,7);
   assert.deepEqual(upgraded.getFrame(sheet.id), frame);
   assert.deepEqual(upgraded.createSheet(create), sheet);
   assert.deepEqual(upgraded.applyOperation(op), committed);

@@ -189,7 +189,7 @@ await verify(async()=>{
   await capture('05-expanded');
   await preview(await text());
   await pass('xiaolong',true);
-  await click('a[href*="/animate"]');
+  await click('a.primary[href*="/animate"]');
   await loaded();
   const {turns,strokes} = await page.evaluate(async()=>{
     const sheet = location.pathname.split('/')[2];

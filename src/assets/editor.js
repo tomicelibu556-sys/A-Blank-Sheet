@@ -532,6 +532,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
         inlineCheck:'1', clientPreview:inlineSlot ??= crypto.randomUUID() });
       if (result === 'stale' || guard.stale()) return guard.conflict();
       form.elements.draft_id.value = result;
+      rememberChecks({checks:[inlineSlot]});
       Object.assign(original,data);
       let notice = $('draft-notice');
       if (!notice) {
@@ -568,7 +569,7 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
     } else if (!preview()) {
       e.preventDefault();
       code.goLine(fault.line);
-    } else if (recheck && vault.active()) {
+    } else if (recheck && (vault.active() || inspector.hasReference())) {
       e.preventDefault();
       checkUnlocked();
     } else if (recheck && batch.value && !savedLocally) {

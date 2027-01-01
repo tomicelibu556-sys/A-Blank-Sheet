@@ -145,7 +145,7 @@ await verify(async()=>{
   await capture('05-album');
   await page.goto(base+'/replay?stroke=71');
   await expect(image,removed);
-  await click('a[href*="/animate"]');
+  await click('a.primary[href*="/animate"]');
   await loaded();
   await page.waitForFunction(()=>document.querySelector('#replay-progress').value==='71' && document.querySelector('#replay-status').textContent.includes('71 /'));
   await expect(replay,removed);
@@ -212,7 +212,7 @@ await verify(async()=>{
   const restoredAlpha = await pixels(image,[]);
   await pass('xiaolong',true);
   assert.deepEqual(await pixels(image,[]),restoredAlpha);
-  await click('a[href*="/animate"]');
+  await click('a.primary[href*="/animate"]');
   await page.waitForFunction(()=>document.querySelector('#replay-status').textContent.includes('8 / 8'));
   assert.deepEqual(await pixels(replay,[]),restoredAlpha);
   assert.deepEqual(await pixels(null,[],await png('#replay-export','09-alpha')),restoredAlpha);

@@ -11,7 +11,8 @@ const hidden = fields => Object.entries(fields).map(([k, v]) =>
 const option = (value, label, selected) =>
   `<option value="${esc(value)}"${selected === value ? ' selected' : ''}>${esc(label)}</option>`;
 
-const css = ['inspector','handles','workbench','turn-tools','turn-player','window-guard','private-draft']
+const css = ['inspector','handles','workbench','turn-tools','turn-player','window-guard','private-draft',
+  'moments','movie','reference','symmetry']
   .map(name=>readFileSync(new URL('./assets/'+name+'.css',import.meta.url),'utf8')).join('\n');
 const basic = `
 *{box-sizing:border-box}body{margin:0;background:#f6f5f1;color:#1b1f24;font:15px/1.6 system-ui,sans-serif}
@@ -79,9 +80,14 @@ ${css}</style></head><body><main><header><a class="brand" href="/"><i class="mar
 <a href="/">画册</a></header>${body}</main>${module ? `<script type="module" src="/assets/${module}.js"></script>` : ''}</body></html>`;
 }
 
+function provenance(sheet) {
+  const origin = sheet.origin;
+  return origin ? `<small class="from-paper">从 <a href="${base(origin)}/replay?stroke=${origin.seq}" target="_blank" rel="noopener">白纸 #${origin.sheet_no} · 第 ${origin.seq} 笔</a> 另画</small>` : '';
+}
+
 function heading(sheet, links = '') {
   const next = sheet.current_turn ? who(sheet.current_turn) + '落笔 · ' : '';
-  return `<div class="bar"><h1>${esc(sheet.title)}</h1><div class="row"><small>${next}${sheet.width} × ${sheet.height} · ${esc(sheet.turn_count)} 轮 · ${esc(sheet.stroke_count)} 笔</small>${links}</div></div>`;
+  return `<div class="bar"><h1>${esc(sheet.title)}</h1><div class="row">${provenance(sheet)}<small>${next}${sheet.width} × ${sheet.height} · ${esc(sheet.turn_count)} 轮 · ${esc(sheet.stroke_count)} 笔</small>${links}</div></div>`;
 }
 
 export const PAPERS = [
@@ -103,7 +109,7 @@ export function renderHome({ sheets = [], watch = [], csrf, op_id }) {
     return `<article class="album-item"><a class="card" href="${base(s)}/${target}">${cover}
 <strong>${esc(s.title)}</strong><small>${s.pending ? (done?'已结画':who(s.current_turn)+'接棒')+' · 先看落笔' :
       (done ? '已结画 · 回放' : who(s.current_turn) + '落笔')+'　·　'+esc(s.stroke_count)+' 笔'}</small></a>
-<div class="row"><a href="${base(s)}/notes">便签</a>
+${provenance(s)}<div class="row"><a href="${base(s)}/notes">便签</a>
 <form method="post" action="${base(s)}/cover">${hidden({ cover_version:s.cover_version,cover_token:s.cover_token,hidden:s.hidden?'0':'1' })}
 <button class="cover-action">${s.hidden?'显示封面':'隐藏封面'}</button></form></div></article>`;
   });
@@ -177,7 +183,7 @@ function turnTools(sheet) {
     '<button type="button" id="play-last">回看上一轮</button><button type="button" id="compare-last" disabled title="松开回到当前画面">按住看交棒前</button>' : ''}</span>`;
 }
 
-export function renderTurnPlayer({sheet, last, embedded, token}) {
+export function renderTurnPlayer({sheet, last, embedded, token, notes = []}) {
   const url = base(sheet);
   const enter = embedded ? '收起回放' : sheet.status === 'finished' ? '查看成品' : '进入画室';
   const title = embedded ? '' : `<div class="bar"><h1>${esc(sheet.title)}</h1>
@@ -188,6 +194,7 @@ data-url="/api/sheets/${esc(sheet.id)}/last?rev=${sheet.revision}">${title}
 ${viewport(sheet, `<img id="turn-before" alt="交棒前" src="${url}/before.svg?rev=${sheet.revision}">
 <canvas id="turn-canvas" width="${sheet.width}" height="${sheet.height}" hidden></canvas>`)}
 <div id="turn-controls" class="tools"></div>
+${last.pending ? '' : momentTray(sheet,notes,{offset:last.first_seq-1,embedded})}
 <form id="turn-continue" action="${url}/reveal" method="post">
 ${embedded ? '' : hidden({reveal_revision:sheet.revision, reveal_turn:last.turn_no, reveal_token:token})}
 <button type="submit" id="turn-enter">${enter}</button></form></section>`, 'turn-player');
@@ -303,16 +310,18 @@ export function renderFinishConfirm({ sheet, csrf, op_id }) {
 <button class="primary">确认结画</button><a href="${base(sheet)}/${sheet.current_turn === 'human' ? 'draw' : 'turn'}">继续画</a></form>`);
 }
 
-export function renderReplay({ sheet, turns, strokes, stroke = sheet.stroke_count, receipt = false }) {
+export function renderReplay({ sheet, turns, strokes, stroke = sheet.stroke_count, receipt = false, notes = [] }) {
   const url = base(sheet);
+  const pinned = new Set(notes.map(n=>n.seq));
   const jump = (n, label) => `<a href="${url}/replay?stroke=${esc(n)}">${esc(label)}</a>`;
   const current = strokes[stroke - 1];
-  return page(sheet.title, heading(sheet, `${journalLink(sheet)}${turnLink(sheet)}<a class="button primary" href="${url}/animate?stroke=${esc(stroke)}">动画回放</a>`) +
+  return page(sheet.title, heading(sheet, `${journalLink(sheet)}${turnLink(sheet)}<a class="button primary" href="${url}/animate?stroke=${esc(stroke)}">动画回放</a><a class="button" href="${url}/animate?stroke=${esc(stroke)}#movie">导出视频</a>`) +
     (receipt ? `<span hidden ${revisionData(sheet)}></span>` : '') +
     paper(sheet, { stroke }) + `<nav class="tools">${jump(0, '白纸')} ${stroke ? jump(stroke - 1, '上一笔') : ''}
 ${esc(stroke)} / ${esc(sheet.stroke_count)}${current ? ' · ' + who(current.author) : ''} ${stroke < sheet.stroke_count ? jump(stroke + 1, '下一笔') : ''} ${jump(sheet.stroke_count, '成品')}</nav>
+${momentTray(sheet,notes,{stroke})}
 <div class="tools">${turns.map(t => jump(t.first_seq - 1, `第 ${t.turn_no} 轮 · ${who(t.author)}`)).join('')}</div>
-<details open><summary>笔序</summary><ol>${strokes.map(s => `<li>${jump(s.seq, `${who(s.author)} · ${describe(s)}`)}</li>`).join('')}</ol></details>`, receipt ? 'window-guard' : undefined);
+<details open><summary>笔序</summary><ol>${strokes.map(s => `<li>${jump(s.seq, `${who(s.author)} · ${describe(s)}`)}${pinned.has(s.seq)?' <small class="pin-mark">有便签</small>':''}</li>`).join('')}</ol></details>`, notes.length ? 'moments' : receipt ? 'window-guard' : '');
 }
 
 export function renderError({ statusCode, title, message, recover }) {
@@ -326,6 +335,58 @@ function journalLink(sheet, author = sheet.current_turn) {
 }
 
 const displayDate = value => new Date(value).toLocaleString('zh-CN', { hour12: false });
+
+// Moment controls live outside the canvas. No note text is serialized into
+// the drawing API, frame images, video frames or a fork's historical ink.
+function momentTray(sheet,notes,{stroke,offset=0,embedded=false}={}) {
+  if (!sheet.stroke_count) return '';
+  const url = base(sheet)+'/moment?rev='+sheet.revision+'&amp;stroke=';
+  const link = (id,label,hash) => `<a id="${id}" ${stroke ? 'href="'+url+stroke+hash+'"' : 'hidden'}
+    data-hash="${hash}"${embedded?' target="_blank" rel="noopener"':''}>${label}</a>`;
+  return `<div class="tools moment-tray" id="moments" data-url="${url}" data-offset="${offset}"
+    ${stroke===undefined?'':'data-static="'+stroke+'"'}>
+    <small id="moment-at">${stroke ? '第 '+stroke+' 笔' : '选定一笔后可留便签'}</small>
+    ${sheet.status==='finished'?link('moment-fork','从这里另画','#branch'):''}
+    ${link('moment-pin','给这笔留言','#comment')}
+    <label class="moment-toggle"${notes.length?'':' hidden'}><input type="checkbox" id="moment-toggle" checked>显示笔迹便签</label>
+    <aside id="moment-card" hidden aria-live="polite"></aside>
+    <template id="moment-records">${notes.map(n=>`<article data-seq="${n.seq}"><small>第 ${n.seq} 笔 · ${who(n.author)} · ${displayDate(n.created_at)}</small><p>${esc(n.text)}</p></article>`).join('')}</template>
+  </div>`;
+}
+
+export function renderPinConflict(text) {
+  return page('保留留言',`<div class="journal"><h1>这张纸或便签有了变化</h1>
+  <p role="alert">这次留言还没有保存。先复制下面的文字，再重新打开回放核对。</p>
+  <textarea readonly rows="6" aria-label="未保存的留言">${esc(text)}</textarea></div>`);
+}
+
+export function renderMoment({sheet,seq,turn,author,notes,note_id,token,forkToken,op_id}) {
+  const url = base(sheet), revision = sheet.revision;
+  const from = url+'/moment?stroke='+seq+'&amp;rev='+revision;
+  const back = sheet.status==='finished' ? url+'/replay?stroke='+seq : url+'/last?rev='+revision;
+  const edit = (id,version,text='')=>`<form action="${url}/pin" method="post">${hidden({
+    author,revision,stroke:seq,note_id:id,version,pin_token:token(id,version)})}
+    <textarea rows="3" name="text" required maxlength="4000" aria-label="${version?'修改笔迹便签':'新笔迹便签'}"
+      placeholder="看到这一笔时，想说什么？">
+${esc(text)}</textarea><button class="primary">${version?'保存修改':'留下便签'}</button></form>`;
+  const roles=['human','xiaolong'].map(a=>`<a class="button${a===author?' primary':''}" href="${from}&amp;author=${a}#comment">${who(a)}</a>`).join('');
+  return page(sheet.title,`<div class="bar"><h1>${esc(sheet.title)}</h1><a href="${back}">回到回放</a></div>
+    <div class="moment-page"><section><img alt="截至第 ${seq} 笔的画面" src="${url}/moment.svg?stroke=${seq}&amp;rev=${revision}">
+    <p>第 ${turn.turn_no} 轮　·　${who(turn.author)}　·　全图第 ${seq} 笔</p></section>
+    <div class="journal">
+    ${forkToken?`<section id="branch"><h2>从这里另画</h2>
+    <p>将前 ${seq} 笔连同图层和擦痕带到新纸，由${who(turn.author==='human'?'xiaolong':'human')}接笔。只可修改自己的笔迹。原画和便签留在原处，隐藏封面的设置会沿用。</p>
+    <form action="${url}/fork" method="post" class="row">${hidden({op_id,revision,stroke:seq,fork_token:forkToken})}
+    <input name="title" maxlength="40" placeholder="新画名（可留空）" aria-label="新画名">
+    <button id="fork-submit" class="primary">铺开新纸</button></form></section>`:
+    '<p class="muted">原画结画后，可以从逐笔回放另开新纸。</p>'}
+    <section id="comment"><h2>给第 ${seq} 笔留言</h2><div class="tools">署名 ${roles}</div>
+    <p class="muted">双方都能在回放时看到。留言不会交棒，也不进入导出。</p>
+    ${edit(note_id,0)}</section>
+    <section id="messages">${notes.map(n=>`<article><strong>${who(n.author)}</strong>　<small>${displayDate(n.created_at)}${n.version>1?' · 修改于 '+displayDate(n.updated_at):''}</small>
+      <p>${esc(n.text)}</p>${n.author===author?`<details><summary>编辑便签</summary>${edit(n.id,n.version,n.text)}</details>`:''}</article>`).join('')}</section>
+    </div></div>`);
+}
 
 export function renderDrafts({sheet, author, studioId}) {
   return page('本机草稿', `<section class="journal" id="draft-archive" data-paper="${esc(sheet.id)}" data-role="${author}" data-version="${sheet.revision}">
@@ -403,12 +464,13 @@ ${viewport(sheet, `<canvas id="draw-canvas" width="${sheet.width}" height="${she
 <button id="draw-export">导出 PNG</button><output id="draw-status">正在铺纸…</output></div>`, 'draw');
 }
 
-export function renderAnimate({ sheet, stroke = 0 }) {
+export function renderAnimate({ sheet, stroke = 0, notes = [] }) {
   return page(sheet.title, heading(sheet, `${journalLink(sheet)}${turnLink(sheet)}<a href="${base(sheet)}/replay">逐笔回放</a>`) +
     `<div class="tools">${viewTools()}${observation()}</div>${viewport(sheet, `<canvas id="replay-canvas" width="${sheet.width}" height="${sheet.height}" data-sheet-id="${esc(sheet.id)}" data-stroke="${esc(stroke)}"></canvas>`)}
 <div class="tools"><button id="replay-play" class="primary">播放</button><button id="replay-prev">上一笔</button><button id="replay-next">下一笔</button>
 <input id="replay-progress" type="range" min="0" max="${esc(sheet.stroke_count)}" value="${esc(stroke)}" aria-label="笔序">
 <select id="replay-speed" aria-label="速度">${[0.5, 1, 2, 4].map(v => option(v, v + '×', 1)).join('')}</select>
-<select id="replay-turn" aria-label="回合"></select><button id="replay-export">导出成品 PNG</button></div>
-<output id="replay-status">正在读取笔迹…</output>`, 'animate');
+<select id="replay-turn" aria-label="回合"></select><button id="replay-export">导出成品 PNG</button>
+<button type="button" id="replay-movie" aria-haspopup="dialog" disabled>导出视频</button></div>
+<output id="replay-status">正在读取笔迹…</output>${momentTray(sheet,notes)}`, 'animate');
 }

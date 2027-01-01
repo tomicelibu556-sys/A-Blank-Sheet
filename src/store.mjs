@@ -89,16 +89,40 @@ const watchSchema = `
 `;
 // A version also identifies the first reader that understands a drawing event.
 // v5 introduced stroke-relative erasure. v6 adds clipping and blending.
-export const DB_VERSION = 6;
+export const DB_VERSION = 7;
 const studioSchema = `
   CREATE TABLE studio (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT;
   INSERT INTO studio VALUES(1,lower(hex(randomblob(16))));
   PRAGMA user_version=5;
 `;
-const selectSheet = `SELECT sheets.*, COALESCE(p.width, ${CANVAS.width}) AS width,
+// A branch carries an immutable prefix of committed ink. Its notes and
+// receipts are local to the new sheet, independent of the parent's.
+const momentSchema = `
+  CREATE TABLE origins (
+    sheet_id TEXT PRIMARY KEY REFERENCES sheets(id),
+    source_id TEXT NOT NULL, source_seq INTEGER NOT NULL CHECK(source_seq>0),
+    FOREIGN KEY(source_id,source_seq) REFERENCES strokes(sheet_id,seq)
+  ) STRICT;
+  CREATE TABLE stroke_notes (
+    sheet_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>0), id TEXT NOT NULL,
+    author TEXT NOT NULL CHECK(author IN ('human','xiaolong')), text TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL,
+    PRIMARY KEY(sheet_id,id), FOREIGN KEY(sheet_id,seq) REFERENCES strokes(sheet_id,seq)
+  ) STRICT;
+  CREATE INDEX stroke_notes_at ON stroke_notes(sheet_id,seq);
+  PRAGMA user_version=7;
+`;
+const selectSheet = `SELECT sheets.*, o.source_id, o.source_seq,
+  (SELECT sheet_no FROM sheets parent WHERE parent.id=o.source_id) AS source_no,
+  COALESCE(p.width, ${CANVAS.width}) AS width,
   COALESCE(p.height, ${CANVAS.height}) AS height FROM sheets
+  LEFT JOIN origins o ON o.sheet_id=sheets.id
   LEFT JOIN paper_sizes p ON p.sheet_id = sheets.id AND p.after_seq = (
     SELECT MAX(after_seq) FROM paper_sizes WHERE sheet_id = sheets.id)`;
+function sheetRecord({source_id,source_no,source_seq,...sheet}) {
+  if (source_id) sheet.origin = {id:source_id, sheet_no:source_no, seq:source_seq};
+  return sheet;
+}
 const originalPaper = { ...CANVAS, offset_x: 0, offset_y: 0 };
 
 // Keep the original (even sub-pixel) path coordinates. A translated viewport
@@ -150,6 +174,7 @@ export function openStore({ filePath }) {
       if (user_version < 4) db.exec(watchSchema);
       if (user_version < 5) db.exec(studioSchema);
       if (user_version < 6) db.exec('PRAGMA user_version=6');
+      if (user_version < 7) db.exec(momentSchema);
       studioId = db.prepare('SELECT id FROM studio WHERE singleton=1').get()?.id;
       if (!studioId) throw new StoreError(500, 'DB_VERSION', '画册标识缺失。');
     });
@@ -161,12 +186,12 @@ export function openStore({ filePath }) {
   function getSheet(id) {
     const row = isSheetId(id) && db.prepare(selectSheet + ' WHERE id=?').get(id);
     if (!row) throw new StoreError(404, 'NOT_FOUND', '找不到这张画纸。');
-    return { ...row };
+    return sheetRecord(row);
   }
 
   function listSheets() {
     return db.prepare(selectSheet + ' ORDER BY status, updated_at DESC, sheet_no DESC')
-      .all().map(row => ({ ...row }));
+      .all().map(sheetRecord);
   }
 
   // Notes and cover preferences have their own revisions. They never take a
@@ -230,19 +255,47 @@ export function openStore({ filePath }) {
     return db.prepare('SELECT * FROM notes WHERE sheet_id=? ORDER BY created_at DESC,rowid DESC').all(id);
   }
 
-  function saveNote({ sheet_id: id, note_id, author, version, text, now }) {
+  function moment(id, seq, revision) {
+    const sheet = getSheet(id);
+    if (revision !== sheet.revision) conflict('STALE_REVISION','画纸已经更新，请重新打开回放。');
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq > sheet.stroke_count) invalid('请选择已完成的一笔。');
+    const last = lastTurn(id);
+    if (last?.pending) conflict('NOT_REVEALED','请先从画册接棒。');
+    if (sheet.status !== 'finished' && seq < last.first_seq)
+      conflict('NOT_FINISHED','结画前只可回看最近一轮。');
+    const turn = db.prepare('SELECT author,turn_no FROM turns WHERE sheet_id=? AND ? BETWEEN first_seq AND last_seq').get(id,seq);
+    return { sheet, seq, turn };
+  }
+
+  function strokeNotes(id, revision, at) {
+    return transaction(()=>{
+      const sheet = getSheet(id);
+      const last = lastTurn(id);
+      if (sheet.revision !== revision || last?.pending) conflict('STALE_REVISION','请从画册重新打开。');
+      const first = sheet.status === 'finished' ? 1 : last?.first_seq ?? 1;
+      return db.prepare(`SELECT * FROM stroke_notes WHERE sheet_id=? AND seq BETWEEN ? AND ?
+          ORDER BY seq,created_at,rowid`).all(id,Math.max(first,at ?? first),at ?? sheet.stroke_count);
+    },false);
+  }
+
+  function saveNote({ sheet_id: id, note_id, author, version, text, now, seq, revision }) {
     if (!AUTHORS.includes(author) || !isOperationId(note_id) || !Number.isSafeInteger(version) || version < 0 ||
         typeof text !== 'string' || !text.isWellFormed() || text.includes('\0') || !text.trim() ||
         [...text].length > 4000) invalid('便签需填写 1–4000 个字。');
     return transaction(() => {
-      getSheet(id);
+      const pinned = seq !== undefined;
+      if (pinned) moment(id,seq,revision);
+      else getSheet(id);
       const at = timestamp(now);
-      const old = db.prepare('SELECT * FROM notes WHERE sheet_id=? AND id=?').get(id, note_id);
+      const table = pinned ? 'stroke_notes' : 'notes';
+      const old = db.prepare('SELECT * FROM '+table+' WHERE sheet_id=? AND id=?').get(id, note_id);
+      if (old && old.seq !== seq) invalid('便签所属笔序不可变更。');
       if (old && old.author !== author) throw new StoreError(403, 'NOT_AUTHOR', '只能修改自己写的便签。');
       if (old?.version === version + 1 && old.text === text) return;
       if ((old?.version ?? 0) !== version) conflict('STALE_NOTE', '便签已有修改。请保留本页文字，重新打开便签后再编辑。');
-      if (old) db.prepare('UPDATE notes SET text=?, updated_at=?, version=version+1 WHERE sheet_id=? AND id=?')
+      if (old) db.prepare('UPDATE '+table+' SET text=?, updated_at=?, version=version+1 WHERE sheet_id=? AND id=?')
         .run(text, at, id, note_id);
+      else if (pinned) db.prepare('INSERT INTO stroke_notes VALUES(?,?,?,?,?,?,?,1)').run(id, seq, note_id, author, text, at, at);
       else db.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,1)').run(id, note_id, author, text, at, at);
     });
   }
@@ -341,6 +394,36 @@ export function openStore({ filePath }) {
     });
   }
 
+  // Reuse the global create receipt. A retry can neither duplicate a branch
+  // nor change the selected frame. The source is read-only throughout.
+  function forkSheet({ sheet_id: source, seq, revision, title = '', op_id, now }) {
+    if (!isSheetId(source) || typeof title !== 'string' || !title.isWellFormed() ||
+      title.includes('\0') || [...title].length > LIMITS.TITLE_LENGTH) invalid('画名最多 40 字。');
+    return mutate(null,op_id,{action:'createSheet',source,seq,revision,title},now,at=>{
+      const {sheet,turn} = moment(source,seq,revision);
+      // An unfinished parent exposes only its latest anonymous playback.
+      // A finished child must never become a way to read that full history.
+      if (sheet.status !== 'finished') conflict('NOT_FINISHED','请在原画结画后从逐笔回放另画。');
+      const id = randomUUID(), next = turn.author === 'human' ? 'xiaolong' : 'human';
+      const { lastInsertRowid } = db.prepare(`INSERT INTO sheets
+        (id,title,first_turn,current_turn,status,turn_count,stroke_count,created_at,updated_at)
+        VALUES(?,?,?,?,'active',?,?,?,?)`).run(id,title.trim(),sheet.first_turn,next,turn.turn_no,seq,at,at);
+      if (!title.trim()) db.prepare('UPDATE sheets SET title=? WHERE id=?').run('白纸 #'+lastInsertRowid,id);
+      db.prepare('INSERT INTO origins VALUES(?,?,?)').run(id,source,seq);
+      db.prepare(`INSERT INTO turns SELECT ?,turn_no,author,first_seq,min(last_seq,?),committed_at
+        FROM turns WHERE sheet_id=? AND first_seq<=?`).run(id,seq,source,seq);
+      db.prepare(`INSERT INTO strokes SELECT ?,seq,turn_no,ink FROM strokes WHERE sheet_id=? AND seq<=?`).run(id,source,seq);
+      // The replay shows old ink on today's paper. Preserve earlier clips,
+      // collapsing all later expansions to the boundary before new ink.
+      db.prepare(`INSERT INTO paper_sizes SELECT ?,after_seq,width,height,offset_x,offset_y
+        FROM paper_sizes WHERE sheet_id=? AND after_seq<?`).run(id,source,seq);
+      db.prepare(`INSERT INTO paper_sizes SELECT ?,?,width,height,offset_x,offset_y
+        FROM paper_sizes WHERE sheet_id=? AND after_seq>=? ORDER BY after_seq DESC LIMIT 1`).run(id,seq,source,seq);
+      db.prepare('INSERT INTO covers SELECT ?,1,1 FROM covers WHERE sheet_id=? AND hidden=1').run(id,source);
+      return getSheet(id);
+    });
+  }
+
   // Run after structural validation, both for private preview and under the
   // commit lock. The author is taken from the turn, never from a client stroke.
   function validateEdits(id, author, strokes) {
@@ -399,7 +482,7 @@ export function openStore({ filePath }) {
     });
   }
 
-  return { studioId, createSheet, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,
+  return { studioId, createSheet, forkSheet, moment, strokeNotes, listSheets, getSheet, getFrame, getReplay, expandSheet, validateEdits,
     album, setCover, notes, saveNote, watchSettings, setWatch, lastTurn, reveal,
     applyOperation, close: () => db.close() };
 }

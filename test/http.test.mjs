@@ -673,3 +673,38 @@ test('加密时仅关闭同一会话的指定普通试画，内嵌核对不再�
   await form(base+'/turn',{...fields,dsl,draft_id:token,action:'commitTurn'},303,cookie);
   assert.equal((await get(base+'/canvas.svg?rev=1',200,img)).text,prior.text);
 });
+
+test('笔迹便签与另画的签名绑定原画和笔序，重复点击不多开，留言不进画面和回放数据',async t=>{
+  const {get,create,form,api} = await fixture(t);
+  const source = await create(), other = await create(), {base} = source;
+  await api(source.human,{...bodyFor(source.text),action:'commitAndFinish',strokes:[dot,dot]});
+  const url = base+'/moment?stroke=1&rev=1&author=xiaolong';
+  await get(base+'/moment?stroke=1&rev=0',409);
+  await get(base+'/moment?stroke=0&rev=1',400);
+  const page = await get(url);
+  const [fields] = formFields(page,base+'/pin');
+  const [start] = formFields(page,base+'/fork');
+  const write = {...fields,text:'两颗心</template><script>1</script>'};
+  await form(other.base+'/pin',write,403);
+  for (const change of [{stroke:'2'},{revision:'2'},{author:'human'},{version:'1'},{note_id:other.id}])
+    await form(base+'/pin',{...write,...change},403);
+  await form(base+'/pin',write);
+  const updated = await get(url);
+  assert.match(updated.text,/两颗心&lt;\/template&gt;&lt;script&gt;/);
+  const [,edit] = formFields(updated,base+'/pin');
+  await form(base+'/pin',{...edit,text:'两颗心都看到了'});
+  const stale = await form(base+'/pin',{...edit,text:'旧窗口的草稿'},409);
+  assert.match(stale.text,/旧窗口的草稿/);
+  const replay = await get(base+'/replay?stroke=1');
+  assert.match(replay.text,/两颗心都看到了/);
+  assert.doesNotMatch((await get(source.replay,200,xhr)).text,/两颗心/);
+  assert.doesNotMatch((await get(base+'/moment.svg?rev=1&stroke=1',200,img)).text,/两颗心/);
+  for (const change of [{stroke:'2'},{revision:'0'},{op_id:other.id},{fork_token:fields.pin_token}])
+    await form(base+'/fork',{...start,...change},403);
+  await form(other.base+'/fork',start,403);
+  const {location} = await form(base+'/fork',start);
+  assert.equal((await form(base+'/fork',start)).location,location);
+  assert.notEqual(location,base+'/turn');
+  assert.match((await get(location)).text,/第 1 笔<\/a> 另画/);
+  assert.doesNotMatch((await get(location)).text,/两颗心/);
+});

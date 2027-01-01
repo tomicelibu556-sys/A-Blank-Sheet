@@ -1,5 +1,5 @@
 import { BLENDS, CANVAS, LIMITS, inRange, isSize, isStyle } from './protocol.mjs';
-import { paintLayers } from './assets/scene.js';
+import { bounds, paintLayers } from './assets/scene.js';
 
 function wrap(sheet, body) {
   if (!isSize(sheet)) throw new TypeError('无效纸张');
@@ -21,6 +21,40 @@ function pigment(fill, definitions) {
 
 function ink(s, definitions, sheet) {
   if (s.erase ? !inRange(s.width, 1, LIMITS.ERASER_MAX) : !isStyle(s)) throw new TypeError('无效画笔');
+  const body = brush(s, definitions, sheet);
+  if (!s.soft || s.erase) return body;
+
+  // Blend the complete mark with its blurred copy in premultiplied sRGB.
+  // The gradient lives in the same local coordinates as the path, inside
+  // any old sheet clip. The filter references only this document's ink.
+  const { x, y, radius, blur } = s.soft;
+  const { x:dx=0, y:dy=0, width, height } = s.clip ?? sheet;
+  const box = bounds(s);
+  const left = Math.max(0,Math.floor(box.left-dx)-2), top = Math.max(0,Math.floor(box.top-dy)-2);
+  const right = Math.min(width,Math.ceil(box.right-dx)+2), bottom = Math.min(height,Math.ceil(box.bottom-dy)+2);
+  if (x+radius <= left || y+radius <= top || x-radius >= right || y-radius >= bottom) return body;
+  const id = 's' + definitions.length;
+  const area = `x="0" y="0" width="${width}" height="${height}"`;
+  const region = `x="${left}" y="${top}" width="${right-left}" height="${bottom-top}"`;
+  definitions.push(
+    `<radialGradient id="${id}g" gradientUnits="userSpaceOnUse" cx="${x}" cy="${y}" r="${radius}">` +
+      '<stop offset=".65"/><stop offset="1" stop-opacity="0"/></radialGradient>',
+    `<rect id="${id}r" ${area} fill="url(#${id}g)"/>`,
+    // Crop the source too. Otherwise a round cap beyond the paper could
+    // still contribute to the blur, even though the output is clipped.
+    `<clipPath id="${id}c"><rect ${area}/></clipPath>`,
+    `<filter id="${id}" filterUnits="userSpaceOnUse" ${region} color-interpolation-filters="sRGB">` +
+      `<feGaussianBlur stdDeviation="${blur}" result="blurred"/>` +
+      `<feImage href="#${id}r" ${area} result="fade"/>` +
+      '<feComposite in="SourceGraphic" in2="fade" operator="out" result="sharp"/>' +
+      '<feComposite in="blurred" in2="fade" operator="in" result="soft"/>' +
+      '<feComposite in="sharp" in2="soft" operator="arithmetic" k2="1" k3="1"/></filter>');
+  // Align the source to its integral filter bounds. A fractional path-sized
+  // source can shift antialiasing on distant curves outside the soft area.
+  return `<g filter="url(#${id})"><rect ${region} fill="transparent"/><g clip-path="url(#${id}c)">${body}</g></g>`;
+}
+
+function brush(s, definitions, sheet) {
   const color = s.erase ? '#000000' : s.color;
   const style = !s.erase && s.fill;
   const cap = s.erase ? 'round' : s.cap ?? 'round';

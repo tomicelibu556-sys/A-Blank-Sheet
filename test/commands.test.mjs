@@ -155,7 +155,7 @@ test('剪贴、解除、中文混合模式、保留字图层名都能转回指�
 test('手册所有片段和完整晚霞可在 1000×700 直接试画，指令、场景与 SVG 一致', () => {
   const manual = readFileSync(new URL('../docs/commands.md',import.meta.url),'utf8');
   const fragments = [...manual.matchAll(/```text\r?\n([\s\S]*?)```/g)].map(m => m[1]);
-  assert.equal(fragments.length,8);
+  assert.equal(fragments.length,10);
   const example = readFileSync(new URL('../docs/sunset.txt',import.meta.url),'utf8');
   const boat = readFileSync(new URL('../docs/look.txt',import.meta.url),'utf8');
   const lit = example.trim()+'\n\n'+readFileSync(new URL('../docs/moonlight.txt',import.meta.url),'utf8');

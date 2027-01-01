@@ -25,13 +25,14 @@ const checks = [], errors = [], posts = [], shots = [];
 let context, app, browser, restarts = 0;
 const record = (check,result=true) => { checks.push({check,result}); console.log(check); };
 
-// Optionally create the encrypted commands with the actual v5 UI, then
+// Optionally create the encrypted commands with the actual v5/v6 UI, then
 // restart on the very same ephemeral origin with today's assets and store.
-async function v5Server() {
-  const release = '405a3bc5cc7b9cad5ea1785d8d93bc0aa94e2dff';
+const prior = process.argv.includes('--from-v5') ? 5 : process.argv.includes('--from-v6') ? 6 : 0;
+async function legacyServer() {
+  const release = prior === 6 ? '93cb9e9a41d42f631521bba0660cfe519b796d38' : '405a3bc5cc7b9cad5ea1785d8d93bc0aa94e2dff';
   const dir = join(temp,'legacy');
   const names = execFileSync('git',['ls-tree','-r','--name-only',release,'--','src',
-    'docs/commands.md','docs/look.txt','docs/sunset.txt'],{encoding:'utf8'}).trim().split(/\r?\n/);
+    'docs/commands.md','docs/look.txt','docs/sunset.txt','docs/moonlight.txt'],{encoding:'utf8'}).trim().split(/\r?\n/);
   for (const name of names) {
     assert.match(name,/^(?:src\/(?:assets\/)?|docs\/)[\w-]+\.[a-z]+$/);
     const file = join(dir,name);
@@ -79,15 +80,15 @@ async function restart() {
   const {port,url} = app;
   await context.close();
   await app.close();
-  const old = process.argv.includes('--from-v5') && !restarts && identity(filePath,5);
+  const old = prior && !restarts && identity(filePath,prior);
   await start(port);
   if (old) {
     const dir=join(temp,'backups');
-    const copies=readdirSync(dir).filter(name=>/^before-v6-.*\.sqlite$/.test(name));
+    const copies=readdirSync(dir).filter(name=>/^before-v7-.*\.sqlite$/.test(name));
     assert.equal(copies.length,1);
-    assert.equal(identity(join(dir,copies[0]),5),old);
-    assert.equal(identity(filePath,6),old);
-    record('使用 v5 程序加密暂存，v6 首次启动只生成一份备份，画册标识不变');
+    assert.equal(identity(join(dir,copies[0]),prior),old);
+    assert.equal(identity(filePath,7),old);
+    record('使用 v'+prior+' 程序加密暂存，v7 首次启动只生成一份备份，画册标识不变');
   }
   assert.equal(app.url,url);
   restarts++;
@@ -322,7 +323,7 @@ async function brushes({page,committed}) {
 }
 
 try {
-  await start(0,process.argv.includes('--from-v5') ? await v5Server() : createServer);
+  await start(0,prior ? await legacyServer() : createServer);
   await brushes(await commands());
   assert.deepEqual(errors,[]);
   record('仅有建纸、手动试画、交棒三次 POST，口令未进入请求，活动页没有明文页签草稿',posts);
