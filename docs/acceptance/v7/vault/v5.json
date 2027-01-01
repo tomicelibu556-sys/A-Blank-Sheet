@@ -1,0 +1,45 @@
+{
+  "browser": "159.0.4402.78",
+  "restarts": 2,
+  "checks": [
+    {
+      "check": "使用 v5 程序加密暂存，v7 首次启动只生成一份备份，画册标识不变",
+      "result": true
+    },
+    {
+      "check": "重启画室与 Edge 后，错口令看不到内容。解锁恢复小龙的当前层、半句指令、待合入批次和上次有效画面",
+      "result": "bceed0fa6e4a3366c6e2af1bb6a6fc631bf2b54329f3f7cd470b1c495f90fd61"
+    },
+    {
+      "check": "补完和合入后自动保存，刷新再解锁、手动试画、先生接棒三处逐像素一致",
+      "result": "ff84eeee527c705dbd0aef9669ef8a3b49663dbd191a35d1762f94a0aeb3201a"
+    },
+    {
+      "check": "第二次重启后，先生解锁前只看到交棒画面，解锁后恢复画笔、图层、手绘和撤销重做",
+      "result": {
+        "two": "da6997e29c84352818cbefefd0d9e8c3cc75930f7d4c53f3365b2480d7d824ee",
+        "three": "81824b302b93e0b3ad36a934189cc896485035729bd9230cbeac5800549613e1"
+      }
+    },
+    {
+      "check": "两个窗口同时续画同一稿，自动另存两份，逐一重新解锁后分别匹配各自画面",
+      "result": [
+        "add28b8119ae485adcc4044026866a9e68ae1980a9f80717f9e3294d2e6c310f",
+        "e7e284e48fa3bd2ff71c68b446ef7b103124ac157af53dd446b60162f6e8b436"
+      ]
+    },
+    {
+      "check": "仅有建纸、手动试画、交棒三次 POST，口令未进入请求，活动页没有明文页签草稿",
+      "result": [
+        "sheets",
+        "preview",
+        "turn"
+      ]
+    }
+  ],
+  "shots": [
+    "01-commands.png",
+    "02-locked.png",
+    "03-fork.png"
+  ]
+}

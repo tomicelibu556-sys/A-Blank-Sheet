@@ -1,0 +1,16 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "对照原始基线的协议、投影、SVG 字节和 Canvas 通道",
+    "result": {
+      "revision": "93cb9e9",
+      "cases": 26,
+      "rgba": 6656000,
+      "max": 0,
+      "diff": 0
+    }
+  }
+]

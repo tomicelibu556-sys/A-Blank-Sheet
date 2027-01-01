@@ -1,0 +1,23 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "两轮 72 笔回放，2 倍速导出",
+    "result": {
+      "bytes": 2064336
+    }
+  },
+  {
+    "check": "最新一轮留言、静态与动画定位、隐藏偏好、另画与独立续画、原画逐帧复查",
+    "result": {
+      "count": 70,
+      "before": "bceed0fa6e4a3366c6e2af1bb6a6fc631bf2b54329f3f7cd470b1c495f90fd61",
+      "finished": "ee059931d14c9e7c731a5af8ca946b0470cc0f011f4d33d9ffa46ae74d175d60",
+      "after": "1b434d71b4252dd34922a7c483e0f02cdc733a87ae37f233e4d8aa7a033b19db",
+      "canvasFrame": "bceed0fa6e4a3366c6e2af1bb6a6fc631bf2b54329f3f7cd470b1c495f90fd61",
+      "canvasAndPng": "ee059931d14c9e7c731a5af8ca946b0470cc0f011f4d33d9ffa46ae74d175d60"
+    }
+  }
+]

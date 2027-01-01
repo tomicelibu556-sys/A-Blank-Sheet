@@ -1,0 +1,22 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "手绘",
+    "result": {
+      "prior": 2,
+      "after": 4,
+      "blocked": 4
+    }
+  },
+  {
+    "check": "指令",
+    "result": {
+      "prior": 2,
+      "after": 4,
+      "blocked": 5
+    }
+  }
+]

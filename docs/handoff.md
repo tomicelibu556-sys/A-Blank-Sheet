@@ -1,10 +1,44 @@
 # A Blank Sheet 开发交接与验收
 
-本次验收的代码是 `7efde96`，使用 v6 格式。v4 发布基线为 `8f067f2`，v5 草稿和擦痕检查点为 `405a3bc`。本版保留这两项进展，加入剪贴蒙版、图层混合与可视化调曲线。旧画不重写，继续通过新操作修改自己的旧笔。
+本版为 v7，开发提交 `e156214`，桌面提交 `e3adb71`。两个目录的源码、测试、画室手册及三个指令示例已经逐项核对。[启用与回退](upgrade.md)说明了如何保留旧画册和未交棒的内容。[指令手册](commands.md)新增水波和两笔爱心两个可直接运行的例子。
+
+## 看看 · 先看落笔
+
+[播放 20.92 秒的模拟回放](acceptance/v7/moments/look.webm) · [回到第 70 笔](acceptance/v7/moments/02-note.png) · [另开新纸](acceptance/v7/moments/03-open.png) · [第一道弯](acceptance/v7/moments/05-half.png) · [成品 PNG](acceptance/v7/moments/finished.png)
+
+试画来自 [70 项指令的《看看》](look.txt)。模拟的第二位画者在帆上画了两笔。测试又从第 70 笔另开一幅画，给它画了不同的结尾。首次进入新纸时的全画面像素与原画第 70 笔一致。新纸续画后，重新检查原画的历史帧、成品和留言，均与之前相同。[像素摘要](acceptance/v7/moments/evidence.json) · [下载后重新解码](acceptance/v7/moments/decode.json)
+
+## v7 功能与边界
+
+| 位置 | 行为与实现 |
+| --- | --- |
+| 逐笔与动画回放 | 「从这里另画」仅在已结画、已揭晓的作品上可用。选定一笔后预览并确认，按当时最后落笔的作者交给另一位。新纸保存独立的历史前缀和来源，保留作者、原笔号、图层、擦除与旧纸裁剪。沿用隐藏封面，便签、草稿和旧回执都不复制。追加笔迹仍检查归属和锁定。[存储](../src/store.mjs) · [新纸](acceptance/v7/moments/04-paper.png) |
+| [笔迹便签](../src/assets/moments.js) | 「给这笔留言」只指向已经完成的笔。未结画时只开放揭晓后的最近一轮，内嵌回放另开留言页，原编辑器留在原地。结画后才可访问全部笔序，防止从新纸回放看到原画尚未开放的历史。共用画册的署名可选，双方没有独立账号。修改需匹配原署名和便签版本。[本轮留言](acceptance/v7/moments/01-turn.png) |
+| [局部柔化](../src/assets/paint.js) | 选笔定中心或写 SOFTEN，每笔保留一处可调整的圆形区域，内圈 65% 全强度，外圈渐弱。先独立渲染这笔和整笔柔边，再混合模糊与清晰部分，之后应用擦痕与图层。移动、旋转、复制和缩放带走柔化位置。可独立移除，不做混色推抹。[选笔](acceptance/v7/soft-controls/01-position.png) · [对照](acceptance/v7/soft/01-soft.png) · [试画与交棒](acceptance/v7/soft-controls/evidence.json) |
+| [对称轴](../src/assets/symmetry.js) | 先生一笔手势生成一对普通笔迹，一次撤销。小龙每个 MIRROR 块生成一笔镜像，也可在面板中追加镜像。保守检查可能相交的擦痕，避免复制出已擦去的线。镜像后可单侧修改，橡皮始终只擦一侧。[调轴](acceptance/v7/symmetry/01-axis.png) · [双翼](acceptance/v7/symmetry/02-wings.png) · [双角](acceptance/v7/symmetry/04-horns.png) · [验证](acceptance/v7/symmetry/evidence.json) |
+| [参考图](../src/assets/reference.js) | 用户手动选一张本地图片。只在当前画页内存中，支持移动、缩放、调透明度和隐藏。无网络上传，不进回放、成品、吸管或加密草稿。刷新、离开和交棒清除。PNG、JPEG、WebP 最大 16 MiB、8192 边长、2400 万像素。显示副本长边最多 4096、总计最多 800 万像素。[导入](acceptance/v7/reference/01-private-overlay.png) · [干净导出](acceptance/v7/reference/04-replay-export.png) · [验证](acceptance/v7/reference/evidence.json) |
+| [回放视频](../src/assets/movie.js) | 完整正式笔序在本机 WebCodecs 编码为无声 WebM VP8，25 帧每秒，0.5–64 倍速，每笔至少一帧。保留手绘采样间隔或将单次长停顿限制在 600 毫秒，省略交棒间的等待。先按原尺寸绘制，输出等比适配偶数尺寸，长边上限 1920、总计 2,073,600 像素。单次最多 30 分钟或 128 MiB。编码器不可用时仍可回放和导出 PNG。[生成完成](acceptance/v7/movie/03-ready.png) · [三次下载解码](acceptance/v7/movie/evidence.json) |
+| 升级 | v7 为另画来源和笔迹便签增加 `origins` 与 `stroke_notes`。不改写旧画的笔迹。服务取得端口后先给 v1–v6 旧库创建完整性校验通过的备份。旧程序无法读 v7。开发前备份和正式启用时的备份用途不同。[v2 与 v4](acceptance/v7/upgrade/evidence.json) · [v5 加密草稿](acceptance/v7/vault/v5.json) · [v6 加密草稿](acceptance/v7/vault/v6.json) |
+
+## v7 验收与独立复核
+
+两个本地仓库分别运行 Node.js 24.16.0 的 214 项测试，全部通过。另在新建的 Edge 159.0.4402.78 配置和随机端口跑过 20 组浏览器验收，包含动态生成的模拟画册、手绘和本机加密草稿。所有写入均使用独立测试环境。没有用任何私人画作或草稿做验收。[测试清单与源码标识](acceptance/v7/verification.json) · [长指令](acceptance/v7/art/evidence.json) · [交棒](acceptance/v7/turn/evidence.json) · [多窗](acceptance/v7/windows/evidence.json) · [逐帧](acceptance/v7/frames/evidence.json) · [重启恢复](acceptance/v7/vault/evidence.json)
+
+三位未继承开发对话的 Codex 分别查看实际改动和隔离运行结果，发现并复测了以下问题。
+
+- 快速播放跨越多个笔序时可能漏掉留言。现按经过的笔序收集，手动定位仍只显示目标笔。[4 倍速](acceptance/v7/review/fast.json)和[8 倍速](acceptance/v7/review/turn.json)复验通过。另从 v6 代码生成模拟旧库，12 个另画切点共核对 90 帧，SVG 一致。
+- 隐藏参考图后居中适配会意外显示图片，无轮廓手绘导出时忽略长停顿。修复后用包含 5 秒间隔的纯填色路径，分别下载并解码出 2.68 秒和 7.08 秒的视频。[媒体复核](acceptance/v7/review/media.json)
+- 柔化时未应用的路径可能被覆盖，角点处的竖轴旋转手柄可能消失，局部滤镜可能干扰远处的曲线边缘。增加[路径保护](acceptance/v7/review/guard-recheck.json)，修正[角点手柄](acceptance/v7/review/axis-oblique-final.json)，并用整数边界对齐 SVG 滤镜源。[旧作对照](acceptance/v7/review/legacy-compare.json)共 26 例，原始 SVG 字节一致，Canvas 的 6,656,000 个通道值完全相同。
+
+**画面精度**　[11 组标准柔化样例](acceptance/v7/soft/evidence.json)的软件渲染最大单通道差为 3/255，[默认图形加速](acceptance/v7/soft/gpu.json)为 4/255。软件渲染另测 [640 组几何和透明度](acceptance/v7/review/soft-region.json)及 [280 组混合渐变](acceptance/v7/review/gradient-region.json)。[默认加速的随机复测](acceptance/v7/review/random-region-gpu.json)中，640 组里有 4 组扩纸后的曲线在柔化范围外各出现 1–2 个抗锯齿像素差异，最大单通道差为 56/255。没有观察到笔迹或坐标改变。WebM 有损压缩，不能用于像素级备份。本轮只验证了 Edge，未用实体触控笔测试。
+
+## v6 历史记录
+
+上版验收的代码是 `7efde96`，使用 v6 格式。v4 发布基线为 `8f067f2`，v5 草稿和擦痕检查点为 `405a3bc`。本版保留这两项进展，加入剪贴蒙版、图层混合与可视化调曲线。旧画不重写，继续通过新操作修改自己的旧笔。
 
 要开始画画，请看[完整指令手册](commands.md)。升级已有画册前请阅读[启用和回退步骤](upgrade.md)。所有截图来自隔离测试环境。
 
-## 本次交付
+## v6 交付
 
 在经典画纸上用小龙指令试画[银龙与月光](sunset.txt)，再把[借一点月光](moonlight.txt)的 18 项指令加入本轮。原来的 269 项保持不变。也可以只试手册中银鳞的小例子。
 
@@ -70,7 +104,7 @@ Node.js 24.16.0 的 128 项测试全部通过。7 组 Edge 159 浏览器脚本�
 | 编辑、图层与橡皮 | [画面计算](../src/assets/scene.js)按笔序还原画面。修改旧笔时追加操作，保持原笔号和历史帧。按画者区分同名层，校验归属和锁定状态。 |
 | 私密试画 | [指令编辑器](../src/assets/editor.js)在本页防抖预览。[草稿](../src/assets/drafts.js)按页签、画作、角色和版本暂存。语法不完整时保留最近有效画面。手动核对后才能确认交棒。 |
 | 画纸、回放与导出 | [鼠标绘画](../src/assets/draw.js)、[选笔面板](../src/assets/inspector.js)、[Canvas](../src/assets/paint.js)、[SVG](../src/svg.mjs) 和[回放](../src/assets/animate.js)共用画面计算。修改渲染时同时检查透明度、擦除、扩纸裁剪和导出。 |
-| 服务与持久化 | [服务](../src/server.mjs)先取得监听端口，再备份并检查旧库。[存储](../src/store.mjs)在事务中升级到 v6，保留交棒的版本检查和重复提交保护。 |
+| 服务与持久化 | [服务](../src/server.mjs)先取得监听端口，再备份并检查旧库。[存储](../src/store.mjs)在事务中升级到 v7，保留交棒的版本检查和重复提交保护。 |
 
 ## 画册与草稿的边界
 
@@ -116,6 +150,12 @@ node tools/verify-cuts.mjs data/checks/cuts
 node tools/verify-light.mjs data/checks/light
 node tools/verify-layer-tools.mjs data/checks/layer-tools
 node tools/verify-handles.mjs data/checks/handles
+node tools/verify-moments.mjs data/checks/moments
+node tools/verify-soft.mjs data/checks/soft
+node tools/verify-soft-controls.mjs data/checks/soft-controls
+node tools/verify-symmetry.mjs data/checks/symmetry
+node tools/verify-reference.mjs data/checks/reference
+node tools/verify-movie.mjs data/checks/movie
 ```
 
 [迁移验收](../tools/verify-upgrade.mjs)会从本地 Git 标签读取旧版代码。在这个公开仓库的完整克隆中，先运行 `git tag --list baseline-before-color-layers-20261231`。若没有该标签，可用以下命令在本地标记已发布的旧版提交。已有标签时跳过第一行。
@@ -124,6 +164,7 @@ node tools/verify-handles.mjs data/checks/handles
 git tag baseline-before-color-layers-20261231 2d3087750f036b1d316eaf25045b1c5f25568bc9
 node tools/verify-upgrade.mjs data/checks/upgrade
 node tools/verify-vault.mjs data/checks/vault-v5 --from-v5
+node tools/verify-vault.mjs data/checks/vault-v6 --from-v6
 ```
 
-升级脚本还读取 v4 发布提交 `8f067f2`，最后一条指令读取 v5 检查点 `405a3bc`。旧代码均从本地 Git 导出到临时目录，只生成模拟画作与测试草稿。测试不需要复制现有画册。
+升级脚本还读取 v4 发布提交 `8f067f2`，最后两条指令分别读取 v5 检查点 `405a3bc` 和 v6 检查点 `93cb9e9`。旧代码均从本地 Git 导出到临时目录，只生成模拟画作与测试草稿。测试不需要复制现有画册。

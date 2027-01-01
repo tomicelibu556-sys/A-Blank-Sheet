@@ -1,0 +1,35 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "同一处的另一笔保持清晰、定中心、移除、撤重、追加指令、私密试画、交棒和两种回放与 PNG",
+    "result": {
+      "before": {
+        "width": 1000,
+        "height": 700,
+        "sample": [
+          "1b1f24",
+          "1b1f24",
+          "1b1f24"
+        ],
+        "hash": "fef7010c8d8a0630a61cf5bc4e15171a8d6c827b7e1c3d53d0ffaf4ca5b2127b"
+      },
+      "softened": {
+        "width": 1000,
+        "height": 700,
+        "sample": [
+          "1b1f24",
+          "7c7e81",
+          "1b1f24"
+        ],
+        "hash": "858d2160c980d8475f022111d13e3f133dd550a559c0fc009993e2df85dbc0c6"
+      },
+      "draft": "d99de07efb7beefa7b1ecd0cb596032a3386a430f1cc6183315f2974918601db",
+      "published": "d99de07efb7beefa7b1ecd0cb596032a3386a430f1cc6183315f2974918601db",
+      "final": "21c42abde21714b702f65c52729d9dfcea7651beb391f3f04a54759ef39854d4",
+      "recent": "21c42abde21714b702f65c52729d9dfcea7651beb391f3f04a54759ef39854d4"
+    }
+  }
+]

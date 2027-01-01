@@ -1,0 +1,275 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "Hidden while replacing and after scale/opacity",
+    "result": {
+      "hidden": true,
+      "opacity": "100",
+      "move": "false",
+      "visible": "显示",
+      "active": "reference-opacity"
+    }
+  },
+  {
+    "check": "Fit hidden",
+    "result": {
+      "hidden": true,
+      "opacity": "100",
+      "move": "false",
+      "visible": "显示",
+      "active": "reference-fit"
+    }
+  },
+  {
+    "check": "Escape mid-drag without ink",
+    "result": {
+      "hidden": false,
+      "opacity": "100",
+      "move": "false",
+      "visible": "隐藏",
+      "active": "reference-move"
+    }
+  },
+  {
+    "check": "Overlay interactions pending requests",
+    "result": []
+  },
+  {
+    "check": "Reference in both editors, unsubmitted magenta, WebM independently decoded",
+    "result": {
+      "duration": 2080,
+      "w": 320,
+      "h": 200,
+      "ms": [
+        10,
+        750,
+        1300
+      ],
+      "points": [
+        [
+          70,
+          44
+        ],
+        [
+          70,
+          95
+        ],
+        [
+          70,
+          150
+        ],
+        [
+          250,
+          175
+        ]
+      ],
+      "samples": [
+        [
+          [
+            255,
+            255,
+            255
+          ],
+          [
+            255,
+            255,
+            255
+          ],
+          [
+            255,
+            255,
+            255
+          ],
+          [
+            255,
+            255,
+            255
+          ]
+        ],
+        [
+          [
+            26,
+            32,
+            35
+          ],
+          [
+            0,
+            136,
+            63
+          ],
+          [
+            255,
+            255,
+            255
+          ],
+          [
+            255,
+            255,
+            255
+          ]
+        ],
+        [
+          [
+            26,
+            32,
+            35
+          ],
+          [
+            0,
+            136,
+            63
+          ],
+          [
+            255,
+            255,
+            255
+          ],
+          [
+            255,
+            255,
+            255
+          ]
+        ]
+      ]
+    }
+  },
+  {
+    "check": "Shortened fill",
+    "result": {
+      "duration": 2680,
+      "w": 320,
+      "h": 200,
+      "ms": [
+        80,
+        900,
+        1650
+      ],
+      "points": [
+        [
+          170,
+          90
+        ]
+      ],
+      "samples": [
+        [
+          [
+            255,
+            255,
+            255
+          ]
+        ],
+        [
+          [
+            254,
+            207,
+            152
+          ]
+        ],
+        [
+          [
+            253,
+            136,
+            0
+          ]
+        ]
+      ]
+    }
+  },
+  {
+    "check": "Freehand noStroke with 5400 ms total time and 5000 ms gap",
+    "result": {
+      "samples": [
+        [
+          10,
+          30,
+          0
+        ],
+        [
+          295,
+          30,
+          200
+        ],
+        [
+          295,
+          160,
+          5200
+        ],
+        [
+          10,
+          160,
+          5400
+        ]
+      ],
+      "skipped": 1000,
+      "retained": 5400,
+      "summary1": "约 3 秒 · 320 × 200 · WebM · 无声",
+      "summary2": "约 8 秒 · 320 × 200 · WebM · 无声",
+      "video": {
+        "duration": 7080,
+        "w": 320,
+        "h": 200,
+        "ms": [
+          90,
+          900,
+          1650,
+          3100,
+          5200,
+          6350
+        ],
+        "points": [
+          [
+            170,
+            90
+          ]
+        ],
+        "samples": [
+          [
+            [
+              255,
+              255,
+              255
+            ]
+          ],
+          [
+            [
+              253,
+              246,
+              234
+            ]
+          ],
+          [
+            [
+              254,
+              229,
+              199
+            ]
+          ],
+          [
+            [
+              254,
+              198,
+              131
+            ]
+          ],
+          [
+            [
+              254,
+              151,
+              30
+            ]
+          ],
+          [
+            [
+              253,
+              136,
+              0
+            ]
+          ]
+        ]
+      }
+    }
+  }
+]
