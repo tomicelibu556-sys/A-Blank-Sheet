@@ -33,12 +33,12 @@ test('SQLite 初始化版本、WAL、十张 STRICT 表与索引', t => {
   const { filePath } = fixture(t);
   const sql = new DatabaseSync(filePath);
   try {
-    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,5);
+    assert.equal(sql.prepare('PRAGMA user_version').get().user_version,6);
     assert.equal(sql.prepare('PRAGMA journal_mode').get().journal_mode,'wal');
     assert.deepEqual(sql.prepare('PRAGMA table_list').all().filter(r=>r.strict).map(r=>r.name).sort(),
       ['covers','notes','operations','paper_sizes','sheets','strokes','studio','turns','unseen_turns','watch_settings']);
     assert.equal(sql.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name IN ('operations_create_once','sheets_album')").get().n,2);
-    for (const v of [6,0]) {
+    for (const v of [7,0]) {
       sql.exec('PRAGMA user_version=' + v);
       assert.throws(()=>openStore({filePath}),error('DB_VERSION',500));
     }
@@ -138,7 +138,7 @@ test('v1 迁移只新增表，旧画作、原始采样和旧回执不重写，�
     sql.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
   const before = rows();
   const upgraded = connect(openStore);
-  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,5);
+  assert.equal(sql.prepare('PRAGMA user_version').get().user_version,6);
   assert.deepEqual(upgraded.getFrame(sheet.id), frame);
   assert.deepEqual(upgraded.createSheet(create), sheet);
   assert.deepEqual(upgraded.applyOperation(op), committed);

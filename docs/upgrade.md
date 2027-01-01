@@ -5,8 +5,8 @@
 1. 等两个人都收笔。保留正在使用的画页，先另存重要指令和图像。希望写入画册的内容请主动交棒。数据库备份只包含已保存的内容，无法恢复页面里尚未交棒的草稿。
 2. 确认不再使用画室后，让旧服务正常退出。用命令行启动的可以在原窗口按 Ctrl+C。桌面版也可以等下一次正常重启电脑。旧服务运行时双击快捷方式，打开的仍是旧版。
 3. 退出后保留原安装目录，另存完整的 `data/`。然后双击原来的 A Blank Sheet 快捷方式，或在原安装目录运行 `node src/server.mjs`。请只启动一份。另一份源代码目录有自己的数据路径。
-4. 首次从 v1 至 v4 的旧画册启动时，画室先取得端口，再将当时的 SQLite 数据和已提交的 WAL 内容一致地备份到 `data/backups/before-v5-*.sqlite`。校验失败时不会开始升级。迁移在事务中补齐缺少的表。v5 在 v4 上新增一张 `studio` 表，存放随机画册标识，供不同画册的本机草稿相互隔离。后续新提交的编辑和复制会携带擦痕跟随标志。旧笔迹、回执、图层、便签和隐藏封面保持原样。
-5. 升级后从画册重新进入。不要在升级前的旧页上提交。确认从画册新进入的落笔页上方出现「私密草稿」。旧的页签暂存沿用原来的查找方式，尚未启用加密的内容不会被自动转存。想试一下，选择「小龙先画」和「经典」纸张，打开指令手册，复制[《看看》](look.txt)里的指令。也可以只做私密试画。
+4. 首次从 v1 至 v5 的旧画册启动时，画室先取得端口，再将当时的 SQLite 数据和已提交的 WAL 内容一致地备份到 `data/backups/before-v6-*.sqlite`。校验失败时不会开始升级。迁移在事务中补齐缺少的表。v5 新增一张 `studio` 表，存放随机画册标识，供不同画册的本机草稿相互隔离。v6 沿用已有标识，不改旧笔迹数据。版本号让不支持剪贴与混合的旧程序在打开时停下来。后续新提交的编辑和复制会携带擦痕跟随标志。旧笔迹、回执、图层、便签和隐藏封面保持原样。
+5. 升级后从画册重新进入。不要在升级前的旧页上提交。确认从画册新进入的落笔页上方出现「私密草稿」。新建独立图层后，层面板里应有「混合模式」和「剪贴到」。旧的页签暂存沿用原来的查找方式，尚未启用加密的内容不会被自动转存。想试一下，选择「小龙先画」和「经典」纸张，打开指令手册，复制[《看看》](look.txt)里的指令。也可以只做私密试画。
 
 ## 接棒和草稿
 
@@ -20,23 +20,23 @@
 
 ## 回到更新前
 
-本次在两个本地仓库分别标记了 `baseline-before-private-drafts-20270101-0122`，对应上版 v4 程序。它们的提交号不同，请使用各自目录里的标签。更早的 `baseline-before-turn-replay-20270101-0046` 对应 v3，`baseline-before-color-layers-20261231` 对应 v2。标签只保存程序。若尚未启用新版，不必从旧备份恢复数据库。
+两个本地仓库的共同回退基线是 `baseline-before-private-drafts-20270101-0122`，对应上版 v4 程序。它们的提交号不同，请使用各自目录里的标签。本次开发标签 `baseline-before-clip-blend-20270101-1250` 在桌面目录指向 v4 程序，在开发目录指向 v5 检查点 `405a3bc`。更早的 `baseline-before-turn-replay-20270101-0046` 对应 v3，`baseline-before-color-layers-20261231` 对应 v2。标签只保存程序。若尚未启用新版，不必从旧备份恢复数据库。
 
 1. 先保留新版完整数据。等双方收笔、交棒和关闭服务后，另存现有的整个 `data/` 目录，保留同一时刻的主库、日志和备份。升级后新增的画作与便签仍在这里。
-2. 选择**本次首次启用**生成的 `before-v5-*.sqlite`，核对来源和时间。不要选用开发开始前的旧快照代替启用备份。以下 PowerShell 命令在原仓库根目录运行。多份备份时先用文件名指定正确的一份。示例回到 v4，若备份来自更早版本，请改用与当时库版本相符的标签。
+2. 选择**本次首次启用**生成的 `before-v6-*.sqlite`，核对来源和时间。不要选用开发开始前的旧快照代替启用备份。以下 PowerShell 命令在原仓库根目录运行。多份备份时先用文件名指定正确的一份。示例回到 v4，若是其他库版本，请用同时期的兼容标签或提交。没有本地标签的完整 GitHub 克隆可用 `8f067f2` 回到 v4。
 
 ```powershell
-$copies = @(Get-ChildItem -LiteralPath data/backups -Filter 'before-v5-*.sqlite' -File)
+$copies = @(Get-ChildItem -LiteralPath data/backups -Filter 'before-v6-*.sqlite' -File)
 if ($copies.Count -ne 1) { throw '请按时间和来源选定唯一的启用前备份' }
 $tag = 'baseline-before-private-drafts-20270101-0122'
-if (Test-Path -LiteralPath ../BlankSheet-before-v5) { throw '回退目录已存在，请先检查' }
-git worktree add --detach ../BlankSheet-before-v5 $tag
+if (Test-Path -LiteralPath ../BlankSheet-before-v6) { throw '回退目录已存在，请先检查' }
+git worktree add --detach ../BlankSheet-before-v6 $tag
 if ($LASTEXITCODE) { throw '未创建旧版工作目录' }
-New-Item -ItemType Directory -Path ../BlankSheet-before-v5/data -ErrorAction Stop
-Copy-Item -LiteralPath $copies[0].FullName -Destination ../BlankSheet-before-v5/data/studio-v1.sqlite -ErrorAction Stop
-node ../BlankSheet-before-v5/src/server.mjs
+New-Item -ItemType Directory -Path ../BlankSheet-before-v6/data -ErrorAction Stop
+Copy-Item -LiteralPath $copies[0].FullName -Destination ../BlankSheet-before-v6/data/studio-v1.sqlite -ErrorAction Stop
+node ../BlankSheet-before-v6/src/server.mjs
 ```
 
-3. 在原本机地址核对旧画册。v4 程序不能打开 v5 主库。旧程序也不能解锁新版浏览器草稿。回到新版原目录及原画册后，仍可在原浏览器里凭口令管理草稿。回退演练时请勿继续创作，独立副本无法自动合并。核对完成，退出旧版服务，再从新版原目录启动。
+3. 在原本机地址核对旧画册。v4、v5 程序均不能打开 v6 主库。v4 及更早程序也不能解锁新版浏览器草稿。回到新版原目录及原画册后，仍可在原浏览器里凭口令管理草稿。回退演练时请勿继续创作，独立副本无法自动合并。核对完成，退出旧版服务，再从新版原目录启动。
 
 切勿用快照覆盖唯一一份画册，也不要把新旧两个时间点的 SQLite 主库与 WAL 混在一起。

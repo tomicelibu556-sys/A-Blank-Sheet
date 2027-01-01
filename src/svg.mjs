@@ -1,4 +1,4 @@
-import { CANVAS, LIMITS, inRange, isSize, isStyle } from './protocol.mjs';
+import { BLENDS, CANVAS, LIMITS, inRange, isSize, isStyle } from './protocol.mjs';
 import { paintLayers } from './assets/scene.js';
 
 function wrap(sheet, body) {
@@ -125,10 +125,28 @@ function compose(strokes, sheet, background) {
     }
     return `<g mask="url(#${masks.get(run.mask)})">${path}</g>`;
   }
-  for (const { runs, opacity } of paintLayers(strokes)) {
+  const plan = paintLayers(strokes);
+  const targets = new Set();
+  for (const l of plan) if (l.clipTo != null && l.runs.length) targets.add(l.clipTo);
+  const sources = new Map();
+  for (const { seq, author, runs, opacity, clipTo, blend = 'normal' } of plan) {
     if (!inRange(opacity,0,1)) throw new TypeError('无效图层透明度');
-    const group = runs.map(renderRun).join('');
-    layers.push(opacity === 1 ? group : `<g opacity="${opacity}">${group}</g>`);
+    if (typeof blend !== 'string' || !Object.hasOwn(BLENDS,blend)) throw new TypeError('无效图层混合模式');
+    const source = sources.get(clipTo);
+    if (clipTo != null && (!source || source.author !== author)) continue;
+    let group = runs.map(renderRun).join('');
+    if (opacity !== 1) group = `<g opacity="${opacity}">${group}</g>`;
+    if (source) group = `<g mask="url(#${source.id})">${group}</g>`;
+    else if (seq > 0 && targets.has(seq) && runs.length) {
+      // Reference only this layer's ink, cuts and opacity. Its blend with
+      // earlier layers belongs outside the reference, as does white paper.
+      const id = 'a' + sources.size, inkId = 'l' + sources.size;
+      sources.set(seq, { id, author });
+      group = `<g id="${inkId}">${group}</g>`;
+      definitions.push(`<mask id="${id}" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="${width}" height="${height}">${use(inkId)}</mask>`);
+    }
+    if (blend !== 'normal') group = `<g style="mix-blend-mode:${blend}">${group}</g>`;
+    layers.push(group);
   }
   return wrap(sheet, (definitions.length ? `<defs>${definitions.join('')}</defs>` : '') +
     (background ? rect : '') + layers.join(''));

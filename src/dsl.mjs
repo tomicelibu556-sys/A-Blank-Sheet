@@ -1,4 +1,4 @@
-import { CANVAS, DEFAULT_STYLES, LIMITS, inRange, isFill, isName, isSize, isStyle, resolveColor } from './protocol.mjs';
+import { BLENDS, CANVAS, DEFAULT_STYLES, LIMITS, inRange, isFill, isName, isSize, isStyle, resolveColor } from './protocol.mjs';
 
 const inside = (x, y, canvas) => inRange(x, 0, canvas.width) && inRange(y, 0, canvas.height);
 const time = n => inRange(n, 0, Number.MAX_SAFE_INTEGER);
@@ -104,7 +104,12 @@ function brush(s, canvas) {
 function layerAction({ layer, op, value }) {
   if (!isName(layer) || layer === 'base') invalid('LAYER', '请使用 1–32 个字母、数字、汉字、下划线或短横线，base 留给默认层。');
   if (op === 'new' && value === undefined) return { kind: 'layer', layer, op };
+  if (op === 'clip' && value !== null && (!isName(value) || value === 'base' || value === layer))
+    invalid('LAYER', '剪贴来源须为另一个独立图层，解除请写 NONE。');
+  if (op === 'blend' && (typeof value !== 'string' || !Object.hasOwn(BLENDS,value)))
+    invalid('LAYER', '混合模式可用 normal（正常）、multiply（正片叠底）或 screen（滤色）。');
   const ok = (op === 'rename' && isName(value) && value !== 'base')
+    || op === 'clip' || op === 'blend'
     || ((op === 'visible' || op === 'locked') && typeof value === 'boolean')
     || (op === 'opacity' && inRange(value, 0, 1))
     || (op === 'order' && Number.isInteger(value) && inRange(value, -100, 100));
@@ -197,6 +202,9 @@ function standalone(line) {
   let value = arg;
   if (op === 'visible' || op === 'locked') value = enabled(arg);
   if (op === 'order' || op === 'opacity') value = scalar(arg);
+  if (op === 'blend') value = Object.keys(BLENDS).find(mode => BLENDS[mode] === arg) ?? arg?.toLowerCase();
+  // NONE is also a legal legacy name. @NONE addresses that layer literally.
+  if (op === 'clip') value = arg === 'NONE' ? null : arg?.replace(/^@/,'');
   return { kind: 'layer', layer, op, value };
 }
 
@@ -358,7 +366,8 @@ export function formatAction(action) {
   const { kind, layer, op, value, targets, patch } = action;
   if (kind === 'layer') {
     const lines = ['LAYER', op.toUpperCase(), layer];
-    if (value !== undefined) lines.push(typeof value === 'boolean' ? (value ? 'on' : 'off') : value);
+    if (op === 'clip') lines.push(value === null ? 'NONE' : value === 'NONE' ? '@NONE' : value);
+    else if (value !== undefined) lines.push(typeof value === 'boolean' ? (value ? 'on' : 'off') : value);
     return lines.join(' ');
   }
   if (kind === 'delete' || kind === 'restore') return kind.toUpperCase() + ' ' + action.target;

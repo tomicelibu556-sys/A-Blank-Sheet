@@ -32,8 +32,10 @@
 .sheet-meta div{margin-bottom:5px}
 #layer-list{display:grid;gap:4px;max-height:190px;overflow:auto;margin-bottom:8px}
 #layer-list button{display:flex;justify-content:space-between;align-items:center;gap:8px}
-#layer-list span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-#layer-list small{white-space:nowrap}
+#layer-list span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:2.5em;text-align:left}
+#layer-list small{text-align:right;max-width:68%;line-height:1.4}
+#layer-properties .sheet-row label[for]{width:5em}
+#clip-tip{display:block;color:#665f76;line-height:1.5}
 #studio-tools #insert-brush,#studio-tools #new-layer,#studio-tools #apply-transform,#studio-tools #apply-appearance,#studio-tools #apply-path{background:#222329;color:white;border-color:#222329}
 #inspector-message{position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);max-width:min(90vw,440px);width:max-content;padding:7px 14px;border-radius:8px;z-index:5;background:#262336;color:#fff;box-shadow:0 3px 8px #25201216;pointer-events:none}
 #selection-path{font:13px/1.5 Consolas,monospace;margin:6px 0;white-space:pre;overflow:auto}

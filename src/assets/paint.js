@@ -1,3 +1,4 @@
+import { BLENDS } from '../protocol.mjs';
 import { paintLayers } from './scene.js';
 
 function fillStyle(ctx, { type, coords, colors }) {
@@ -86,7 +87,7 @@ export function whitePaper(size) {
 
 // Build an independent alpha mask just as SVG does. Cutting directly into
 // translucent paint can give its antialiased edges different coverage.
-let layer, group;
+let layer, group, matte;
 const masks = [];
 function buffer(canvas, size) {
   return canvas && canvas.width === size.width && canvas.height === size.height ? canvas : newPaper(size);
@@ -223,33 +224,91 @@ function drawRuns(ctx, runs, size, reverse) {
 }
 
 const directRunLimit = 8;
+const reverseRuns = runs => runs.length > directRunLimit && runs.some(r=>r.mask);
+
+// Reuse the renderer's single full-size matte. Re-rasterizing a diagonal on
+// a smaller canvas can change antialiasing, even with a generous margin.
+// Weak keys let the inspector drop all references to the previous drawing.
+let matteOwner = new WeakSet();
+function sourceMask(source,size) {
+  if (!matteOwner.has(source) || matte.width !== size.width || matte.height !== size.height) {
+    matte = buffer(matte,size);
+    flatten(matte,source.runs,size);
+    matteOwner = new WeakSet([source]);
+  }
+  return matte;
+}
+
+function clipLayer(ctx,source,size,x=0,y=0) {
+  ctx.globalAlpha = source.opacity;
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(sourceMask(source,size),x,y);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+}
+
+// Use the same destination-in rounding as actual ink, and only read back
+// a small region per immutable source for nearby pointer events.
+const samples = new WeakMap();
+let probe;
+export function layerCovers(source, x, y, size) {
+  if (!source?.runs.length || !source.opacity || x < 0 || y < 0 || x >= size.width || y >= size.height) return false;
+  const side = 64, left = Math.floor(x/side)*side, top = Math.floor(y/side)*side;
+  let sample = samples.get(source);
+  if (!sample || sample.left !== left || sample.top !== top || sample.width !== size.width || sample.height !== size.height) {
+    probe ??= newPaper({width:side,height:side}).getContext('2d',{willReadFrequently:true});
+    clear(probe,probe.canvas);
+    clipLayer(probe,source,size,-left,-top);
+    const { data } = probe.getImageData(0,0,side,side);
+    sample = { left,top,width:size.width,height:size.height,data };
+    samples.set(source,sample);
+  }
+  const index = (Math.floor(y)-top)*side + Math.floor(x)-left;
+  return sample.data[index*4+3] > 0;
+}
+
+function flatten(paper, runs, size) {
+  const dst = paper.getContext('2d');
+  dst.clearRect(0, 0, size.width, size.height);
+  drawRuns(dst, runs, size, reverseRuns(runs));
+  return dst;
+}
 
 export function paintScene(ctx, strokes, size = ctx.canvas) {
   clear(ctx, size);
   const layers = paintLayers(strokes);
-  for (const { runs, opacity } of layers) {
+  const sources = new Map();
+  for (const current of layers) {
+    const { seq, author, runs, opacity, clipTo, blend = 'normal' } = current;
     if (!runs.length) continue;
+    if (typeof blend !== 'string' || !Object.hasOwn(BLENDS,blend)) throw new TypeError('无效图层混合模式');
+    if (clipTo == null && seq > 0) sources.set(seq, current);
+    const source = sources.get(clipTo);
+    if (clipTo != null && (!source || source.author !== author)) continue;
     // Small scenes need no extra compositing buffer for the reverse pass.
-    const reverse = runs.length > directRunLimit && runs.some(r=>r.mask);
-    if (opacity === 1 && !reverse) {
+    if (!source && blend === 'normal' && opacity === 1 && !reverseRuns(runs)) {
       drawRuns(ctx, runs, size);
       continue;
     }
-    // Opacity applies once to the flattened layer, including overlaps.
+    // Clip, opacity and blend each apply once to the flattened layer.
     group = buffer(group,size);
-    const dst = group.getContext('2d');
-    dst.clearRect(0, 0, size.width, size.height);
-    drawRuns(dst, runs, size, reverse);
+    const dst = flatten(group, runs, size);
+    if (source) clipLayer(dst,source,size);
     ctx.globalAlpha = opacity;
+    if (blend !== 'normal') ctx.globalCompositeOperation = blend;
     ctx.drawImage(group, 0, 0);
+    if (blend !== 'normal') ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
   }
   // Replay can draw new ink on the top opaque layer without recomposing
   // earlier layers. Keep only the metadata, not the resolved geometry.
-  const { name, author, opacity, runs } = layers.at(-1);
+  const { name, author, opacity, runs, clipTo, blend = 'normal' } = layers.at(-1);
   // A new stroke can add a run. Beyond the threshold a layer is flattened
   // offscreen, so drawing over the previous white composite rounds differently.
-  return { name, author, opacity, canOverlay:opacity === 1 && runs.length < directRunLimit };
+  // The first stroke on an empty source may reveal other layers above it.
+  const canOverlay = opacity === 1 && blend === 'normal' && clipTo == null &&
+    (name === 'base' || runs.length > 0) && runs.length < directRunLimit;
+  return { name, author, opacity, canOverlay };
 }
 
 export function savePng(strokes, size) {

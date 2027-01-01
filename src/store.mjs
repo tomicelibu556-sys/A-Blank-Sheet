@@ -87,9 +87,9 @@ const watchSchema = `
   ) STRICT;
   PRAGMA user_version=4;
 `;
-// v5 also marks the first reader that understands stroke-relative erasure.
-// Older programs must decline the file instead of silently drawing wrong cuts.
-export const DB_VERSION = 5;
+// A version also identifies the first reader that understands a drawing event.
+// v5 introduced stroke-relative erasure. v6 adds clipping and blending.
+export const DB_VERSION = 6;
 const studioSchema = `
   CREATE TABLE studio (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT;
   INSERT INTO studio VALUES(1,lower(hex(randomblob(16))));
@@ -149,6 +149,7 @@ export function openStore({ filePath }) {
       if (user_version < 3) db.exec(albumSchema);
       if (user_version < 4) db.exec(watchSchema);
       if (user_version < 5) db.exec(studioSchema);
+      if (user_version < 6) db.exec('PRAGMA user_version=6');
       studioId = db.prepare('SELECT id FROM studio WHERE singleton=1').get()?.id;
       if (!studioId) throw new StoreError(500, 'DB_VERSION', '画册标识缺失。');
     });

@@ -11,7 +11,7 @@ const hidden = fields => Object.entries(fields).map(([k, v]) =>
 const option = (value, label, selected) =>
   `<option value="${esc(value)}"${selected === value ? ' selected' : ''}>${esc(label)}</option>`;
 
-const css = ['inspector','workbench','turn-tools','turn-player','window-guard','private-draft']
+const css = ['inspector','handles','workbench','turn-tools','turn-player','window-guard','private-draft']
   .map(name=>readFileSync(new URL('./assets/'+name+'.css',import.meta.url),'utf8')).join('\n');
 const basic = `
 *{box-sizing:border-box}body{margin:0;background:#f6f5f1;color:#1b1f24;font:15px/1.6 system-ui,sans-serif}
@@ -224,7 +224,7 @@ function colors(strokes, author) {
   return [...new Set(strokes.filter(s => s.author === author && s.color).map(s => s.color).reverse())].slice(0, 6);
 }
 function describe(s) {
-  if (s.kind === 'layer') return '图层 · ' + s.layer + ' · ' + ({new:'新建',rename:'改名',visible:'显隐',opacity:'透明度',locked:'锁定',order:'排序'})[s.op];
+  if (s.kind === 'layer') return '图层 · ' + s.layer + ' · ' + ({new:'新建',rename:'改名',visible:'显隐',opacity:'透明度',locked:'锁定',order:'排序',clip:s.value===null?'解除剪贴':'剪贴蒙版',blend:'混合模式'})[s.op];
   if (s.kind === 'edit' || s.kind === 'copy') return (s.kind === 'copy' ? '复制' : '编辑') + ' #' + s.targets.join(', #');
   if (s.erase) return '局部擦除 · 直径 ' + s.width;
   if (s.kind === 'delete') return '删除第 ' + s.target + ' 笔';
@@ -350,15 +350,17 @@ ${notes.map(n=>`<article><div class="bar"><strong>${who(n.author)}</strong><smal
 </div>`);
 }
 
-export function renderManual(raw, example, boat) {
+export function renderManual(raw, example, boat, light) {
   const guide = raw.split(/^```[^\n]*$/gm).map((block,i)=>{
     if (i%2) return `<pre>${esc(block.trim())}</pre>`;
     return esc(block.trim()).replace(/^#{1,4} (.+)$/gm,'<h2>$1</h2>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
   }).join('');
-  return page('绘画指令', `<article class="manual"><p>跳到试画指令　<a href="#look">看看 ↓</a>　<a href="#sample">银龙与月光 ↓</a></p>
+  return page('绘画指令', `<article class="manual"><p>跳到试画指令　<a href="#look">看看 ↓</a>　<a href="#sample">银龙与月光 ↓</a>　<a href="#moonlight">借一点月光 ↓</a></p>
 <div>${guide}</div><h2 id="look">看看 · 留一面空帆给下一位画者</h2>
 <pre>${esc(boat?.trim())}</pre><h2 id="sample">银龙与月光 · 复制到空白画纸试画</h2>
-<pre>${esc(example.trim())}</pre></article>`);
+<pre>${esc(example.trim())}</pre><h2 id="moonlight">借一点月光 · 接在《银龙与月光》后面</h2>
+<p>试画上面那幅画后，点「追加一批」，把下方整段加入本轮。放大看看朝月亮的龙角和鼻尖。试着隐藏「暖金」或「借月光」层，再看光线的变化。</p>
+<pre>${esc(light.trim())}</pre></article>`);
 }
 
 function drawingData(strokes, author, sheet) {

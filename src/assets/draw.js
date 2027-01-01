@@ -35,15 +35,25 @@ function touches(s, [x,y], tolerance = 0) {
   return false;
 }
 
-export function hitStroke(strokes, point, tolerance = 0, layer = 'base') {
+export function hitStroke(strokes, point, tolerance = 0, layer = 'base', size = CANVAS) {
   const layers = paintLayers(strokes);
   if (typeof Path2D !== 'undefined') {
-    const hit = makeHitTest(layers, document.createElement('canvas').getContext('2d'));
+    const hit = makeHitTest(layers, document.createElement('canvas').getContext('2d'),size);
     return hit(point,'human',layer,tolerance)?.seq;
   }
   // Headless callers of the original freehand helper may have no DOM.
-  const runs = layers.find(l=>l.name===layer && (!l.author || l.author==='human'))?.runs ?? [];
-  for (const run of runs.reverse()) {
+  const current = layers.find(l=>l.name===layer && (!l.author || l.author==='human'));
+  if (!current) return;
+  if (current.clipTo !== undefined) {
+    const source = layers.find(l=>l.seq===current.clipTo && l.author==='human');
+    if (!source || !hitFreehand(source,point,0)) return;
+  }
+  return hitFreehand(current,point,tolerance);
+}
+
+function hitFreehand({runs}, point, tolerance) {
+  for (let j=runs.length-1;j>=0;j--) {
+    const run = runs[j];
     let masked = false;
     for (let m=run.mask; m; m=m.next) if (m.stroke.author==='human' && m.stroke.points &&
       touches(m.stroke, inverseCut(m,point))) { masked=true; break; }
@@ -207,7 +217,7 @@ export function bindDraw(canvas, previous = [], tools = {}) {
       if (tools.mode === 'delete') {
         const layer = tools.style?.(true).layer ?? 'base';
         const target = tools.hit ? tools.hit(point,'human',layer)?.seq :
-          hitStroke(history,point,3*size.width/rect.width,layer);
+          hitStroke(history,point,3*size.width/rect.width,layer,size);
         if (!target) return refresh('请点在当前图层中自己可见的笔迹上。');
         return apply({kind:'delete',target});
       }

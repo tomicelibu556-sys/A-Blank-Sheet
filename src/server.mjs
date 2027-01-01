@@ -13,7 +13,7 @@ import { makeTurnFrames } from './assets/turn-frames.js';
 import { DB_VERSION, openStore, StoreError } from './store.mjs';
 import * as html from './html.mjs';
 
-const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'drafts',
+const assets = new Map(['draw', 'animate', 'scene', 'controls', 'paint', 'editor', 'inspector', 'handles', 'drafts',
   'turn-player', 'turn-frames', 'hold', 'turn-tools', 'window-guard', 'vault', 'private-draft'].map(name => [
   `/assets/${name}.js`, readFileSync(new URL(`./assets/${name}.js`, import.meta.url)),
 ]));
@@ -23,6 +23,7 @@ for (const name of ['dsl', 'protocol']) {
 const manual = readFileSync(new URL('../docs/commands.md', import.meta.url), 'utf8');
 const example = readFileSync(new URL('../docs/sunset.txt', import.meta.url), 'utf8');
 const boat = readFileSync(new URL('../docs/look.txt', import.meta.url), 'utf8');
+const light = readFileSync(new URL('../docs/moonlight.txt', import.meta.url), 'utf8');
 // The form still works without JS. Only these exact local controls may run on
 // private forms. Imported modules are local assets. No network API or inline code.
 const integrity = 'sha256-' + createHash('sha256').update(assets.get('/assets/controls.js')).digest('base64');
@@ -476,7 +477,7 @@ export function createServer({
     const body = isGet ? null : await readBody(req, app.url, api);
     if (isGet) {
       if (path === '/health') return json(res, 200, { status: 'ok', service: 'ABlankSheet', port: actualPort });
-      if (path === '/commands') return page(res, html.renderManual(manual, example, boat));
+      if (path === '/commands') return page(res, html.renderManual(manual, example, boat, light));
       if (path === '/') return page(res, html.renderHome({
         watch: store.watchSettings().map(w => ({...w, token:sign('watch', w.author, w.version, w.enabled ? '0' : '1')})),
         sheets: store.album().map(s => ({ ...s,

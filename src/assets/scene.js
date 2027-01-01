@@ -1,4 +1,4 @@
-import { inRange, isName, isStyle, LIMITS } from '../protocol.mjs';
+import { BLENDS, inRange, isName, isStyle, LIMITS } from '../protocol.mjs';
 
 // Only mark newly normalized operations. Existing events keep their original
 // paper-relative erasers, including old copies that started with no cuts.
@@ -197,7 +197,31 @@ function revise(event, originals, size) {
 const base = Object.freeze({ name:'base', author:null, order:0, seq:0, opacity:1, visible:true, locked:false });
 const layerKey = (author, name) => author + ':' + name;
 const byDepth = (a,b) => a.order - b.order || a.seq - b.seq;
-function updateLayer(layers, orders, event) {
+const expansionLimit = 4_000_000;
+
+// Names can be reused after a rename. Store only the source's stable layer
+// id on a child, and keep reverse links private to this resolution.
+function bindClip(clips, layer, source, seq) {
+  if (source) {
+    if (layer === source || byDepth(source,layer) >= 0)
+      reject(seq, '剪贴来源必须是自己位于下方的其他图层。');
+    if (source.clipTo !== undefined || clips.has(layer.seq))
+      reject(seq, '剪贴蒙版不可嵌套，请先解除原有剪贴。');
+  }
+  if (layer.clipTo !== undefined) {
+    const previous = clips.get(layer.clipTo);
+    previous.children.delete(layer);
+    if (!previous.children.size) clips.delete(layer.clipTo);
+    delete layer.clipTo;
+  }
+  if (source) {
+    layer.clipTo = source.seq;
+    if (!clips.has(source.seq)) clips.set(source.seq, { source, children:new Set() });
+    clips.get(source.seq).children.add(layer);
+  }
+}
+
+function updateLayer(layers, orders, clips, event, charge) {
   const { layer:name, author, op, value, seq } = event;
   const key = layerKey(author, name);
   const layer = layers.get(key);
@@ -221,7 +245,22 @@ function updateLayer(layers, orders, event) {
     layers.delete(key);
     layer.name = value;
     layers.set(layerKey(author, value), layer);
+  } else if (op === 'clip') {
+    const source = value === null ? null : isName(value) && value !== 'base' && layers.get(layerKey(author,value));
+    if (value !== null && !source) reject(seq, '剪贴来源必须是自己已建立的图层，不能使用默认纸面。');
+    bindClip(clips,layer,source,seq);
+  } else if (op === 'blend' && typeof value === 'string' && Object.hasOwn(BLENDS,value)) {
+    layer.blend = value;
   } else if (op === 'order' && Number.isInteger(value) && inRange(value,-100,100)) {
+    const next = { order:value, seq:layer.seq };
+    if (layer.clipTo !== undefined && byDepth(clips.get(layer.clipTo).source,next) >= 0)
+      reject(seq, '剪贴图层必须保持在来源图层上方。');
+    const children = clips.get(layer.seq)?.children;
+    if (children && value > layer.order) {
+      if (charge) charge(seq,children.size);
+      for (const child of children) if (byDepth(next,child) >= 0)
+        reject(seq, '来源图层必须保持在所有剪贴图层下方。');
+    }
     const counts = orders.get(author);
     if (layer.order > 0) counts[layer.order]--;
     if (value > 0) counts[value]++;
@@ -231,17 +270,171 @@ function updateLayer(layers, orders, event) {
   else reject(seq, '图层设置无效。');
 }
 
+// The canvas caches the last clipping source. A,B,A needs a second pass
+// through A, but A,A and A,ordinary,A reuse it. Validate every step of the
+// pending turn, including states that disappear before the final frame.
+function clipBudget(layers, records, hidden, charge) {
+  const data = new Map(), bindings = new Map(), marks = new Map();
+  const erasers = new Map(), anchors = new Map(), pending = new Set();
+  let upper = 0, extra = 0, sources = 0, dirty = true, started = false;
+  function state(layer) {
+    if (!data.has(layer.seq))
+      data.set(layer.seq,{ layer, children:0, paint:0, points:0, repeats:0, ids:new Set(), unused:0 });
+    return data.get(layer.seq);
+  }
+  function bind(layer) {
+    const old = bindings.get(layer), next = data.get(layer.clipTo);
+    if (old === next) return;
+    if (old) {
+      if (--old.children) upper -= old.points;
+      else { sources--; old.repeats = 0; }
+    }
+    if (next) {
+      if (next.children++) upper += next.points;
+      else sources++;
+      if (next.children > 1 && next.uncertain) pending.add(next);
+      bindings.set(layer,next);
+    } else bindings.delete(layer);
+    dirty = true;
+  }
+  function adjust(item, points, count, invalidate = true) {
+    // A change to old masks invalidates only this source's deduction. A new
+    // pen stroke is newer than all erasers and leaves existing masks alone.
+    if (invalidate && item.masked) {
+      points += item.unused;
+      item.unused = 0;
+      item.uncertain = true;
+    }
+    if (item.children > 1 && item.uncertain) pending.add(item);
+    upper += points * Math.max(0,item.children-1);
+    extra += points * item.repeats;
+    item.points += points;
+    const before = item.paint;
+    item.paint += count;
+    if ((before === 0) !== (item.paint === 0) && (item.children || bindings.has(item.layer))) dirty = true;
+  }
+  function measure(id, fresh = false) {
+    const old = marks.get(id), { ink, layer } = records.get(id);
+    if (ink.erase) {
+      if (hidden.has(id)) erasers.delete(id);
+      else erasers.set(id,ink);
+    }
+    const item = layer.seq && !hidden.has(id) && !ink.cutOnly && paintsInk(ink) ? state(layer) : null;
+    if (old && old.item !== item) {
+      old.item.ids.delete(id);
+      adjust(old.item,-old.points,-old.paint);
+    }
+    if (!item) {
+      marks.delete(id);
+      return;
+    }
+    const paint = ink.erase ? 0 : 1;
+    item.ids.add(id);
+    if (ink.erase || ink.cuts) item.masked = true;
+    let points = (ink.points ?? ink.commands).length;
+    if (ink.cuts) for (const { seq } of ink.cuts) {
+      if (hidden.has(seq)) continue;
+      const cut = records.get(seq).ink;
+      points += (cut.points ?? cut.commands).length;
+    }
+    if (old?.item === item)
+      adjust(item,points-old.points,paint-old.paint,old.ink.cuts !== ink.cuts || old.ink.cutAfter !== ink.cutAfter);
+    else adjust(item,points,paint,!fresh || (!!ink.erase && !item.paint));
+    marks.set(id,{ item, points, paint, ink });
+  }
+  // Gross point counts include every eraser and every carried reference.
+  // Near the limit use the renderer's mask graph to count only reachable
+  // nodes, once per shared mask. The graph needs anchors but no copied paths.
+  function refine(seq) {
+    for (const item of pending) {
+      if (item.children < 2 || !item.paint) continue;
+      charge(seq,item.ids.size);
+      const strokes = [...item.ids].sort((a,b)=>a-b).map(id=>marks.get(id).ink);
+      for (const s of strokes) if (s.cuts) charge(seq,s.cuts.length);
+      const seen = new Set();
+      let points = 0;
+      for (const run of runsForLayer(strokes,erasers,anchors,true)) {
+        for (const s of run.strokes) points += (s.points ?? s.commands).length;
+        for (let m = run.mask; m && !seen.has(m); m = m.next) {
+          seen.add(m);
+          points += (m.stroke.points ?? m.stroke.commands).length;
+        }
+      }
+      item.uncertain = false;
+      item.unused = item.points - points;
+      adjust(item,-item.unused,0,false);
+    }
+    pending.clear();
+  }
+  function visible({ layer, paint }) {
+    return paint && layer.visible && layer.opacity;
+  }
+  return (event, changed, layer) => {
+    if (!started) {
+      for (const l of layers.values()) state(l);
+      for (const l of layers.values()) if (l.clipTo !== undefined) bind(l);
+      for (const id of records.keys()) measure(id);
+      started = true;
+    } else if (layer) {
+      const item = state(layer);
+      if (event.op === 'clip') bind(layer);
+      if ((item.children || layer.clipTo !== undefined) && ['visible','opacity','order'].includes(event.op))
+        dirty = true;
+    } else {
+      for (const id of changed) measure(id,event.kind === 'freehand' || event.kind === 'vector');
+      if (event.kind === 'restore') {
+        const { ink, followers } = records.get(changed[0]);
+        if (followers) for (const id of followers) {
+          const mark = marks.get(id);
+          if (!mark) continue;
+          const points = (ink.points ?? ink.commands).length;
+          mark.points -= points;
+          adjust(mark.item,-points,0);
+        }
+      }
+    }
+
+    // Usually even the worst-case ordering is safe. Only sort when necessary,
+    // reusing the last ordering when paths grow or change without a rebind.
+    if (upper <= expansionLimit || sources < 2) return;
+    if (pending.size) refine(event.seq);
+    if (upper <= expansionLimit) return;
+    if (dirty) {
+      charge(event.seq,bindings.size);
+      const active = [], seen = new Set();
+      for (const [child,source] of bindings) {
+        source.repeats = 0;
+        if (visible(source) && visible(state(child))) active.push(child);
+      }
+      let last;
+      extra = 0;
+      for (const child of active.sort(byDepth)) {
+        const source = bindings.get(child);
+        if (source !== last && seen.has(source)) {
+          source.repeats++;
+          extra += source.points;
+        }
+        seen.add(source);
+        last = source;
+      }
+      dirty = false;
+    }
+    if (extra > expansionLimit) reject(event.seq, '交错剪贴需要重复绘制过多路径，请将同一来源的剪贴图层排在一起。');
+  };
+}
+
 // Structured input is normalized by dsl.mjs. Resolve in sequence, so locks,
 // ownership and targets are checked at the exact point of every operation.
 // Records reference layer objects by identity, never by a stale display name.
 export function resolveScene(strokes, size, observe) {
   const layers = new Map(), orders = new Map(), records = new Map(), deletes = new Map();
+  const clips = new Map();
   const hidden = new Set(), erasers = new Map(), boxes = new WeakMap();
   const referenceCost = 16;
-  let turn, expanded = 0;
+  let turn, checkClips, expanded = 0;
   function charge(seq, amount) {
     expanded += amount;
-    if (expanded > 4_000_000) reject(seq, '本轮展开的修改或复制过大，请分轮进行。');
+    if (expanded > expansionLimit) reject(seq, '本轮展开的修改或复制过大，请分轮进行。');
   }
   // Active erasers in newest-first order, indexed by layer identity. A
   // RESTORE unlinks in constant time after checking its own dependents.
@@ -319,9 +512,10 @@ export function resolveScene(strokes, size, observe) {
     if (raw.kind === 'hidden') continue;
     const e = raw.seq === undefined ? { ...raw, seq: i+1 } : raw;
     const { seq, author, kind } = e;
+    const writing = size && !observe && e.turn_no === strokes.at(-1).turn_no;
     if (e.turn_no !== turn) { turn = e.turn_no; expanded = 0; }
     if (kind === 'layer') {
-      updateLayer(layers, orders, e);
+      updateLayer(layers, orders, clips, e, writing && charge);
     } else if (kind === 'delete') {
       target(e, e.target, '删除');
       hidden.add(e.target);
@@ -376,11 +570,15 @@ export function resolveScene(strokes, size, observe) {
     // A turn replay needs the same ownership, layer identities and revisions
     // as a full render. The observer reads the live maps synchronously, once
     // per operation, without re-resolving every prefix of a long turn.
-    if (observe) {
+    if (observe || (writing && (clips.size || checkClips))) {
       const layer = kind === 'layer' && layers.get(layerKey(author, e.op === 'rename' ? e.value : e.layer));
       const changed = layer ? [] : kind === 'edit' ? e.targets : kind === 'delete' ? [e.target]
         : kind === 'restore' ? [deletes.get(e.target)?.target ?? e.target] : [seq];
-      observe(e, changed, layer, records, hidden);
+      if (observe) observe(e, changed, layer, records, hidden);
+      else {
+        checkClips ??= clipBudget(layers,records,hidden,charge);
+        checkClips(e,changed,layer);
+      }
     }
   }
 
@@ -395,7 +593,7 @@ export function resolveScene(strokes, size, observe) {
 // An eraser that is only visible as a carried hole needs no old position
 // or layer. Anchor at the first sample, or at a local clipping rectangle
 // if the eraser crossed an edge of an older sheet.
-function localCut(ink, unclipped) {
+function localCut(ink, unclipped, anchorOnly = false) {
   const stroke = { ...ink }, { x = 0, y = 0 } = ink.clip ?? {};
   if (ink.clip && !unclipped) {
     const b = bounds(ink), right = x + ink.clip.width, bottom = y + ink.clip.height;
@@ -408,13 +606,13 @@ function localCut(ink, unclipped) {
       const width = (b.right > right ? right : Math.ceil(b.right)+2) - left;
       const height = (b.bottom > bottom ? bottom : Math.ceil(b.bottom)+2) - top;
       stroke.clip = {x:0,y:0,width,height};
-      if (left !== x || top !== y) mapPath(stroke,(a,b) => [a+(x-left),b+(y-top)]);
+      if (!anchorOnly && (left !== x || top !== y)) mapPath(stroke,(a,b) => [a+(x-left),b+(y-top)]);
       return { stroke, x:left, y:top };
     }
   }
   delete stroke.clip;
   const [u,v] = ink.points?.[0] ?? ink.commands[0].slice(1);
-  if (u || v) mapPath(stroke,(a,b) => [a-u,b-v]);
+  if (!anchorOnly && (u || v)) mapPath(stroke,(a,b) => [a-u,b-v]);
   return { stroke, x:x+u, y:y+v };
 }
 
@@ -436,7 +634,7 @@ export function rebaseCut(ink, refs) {
 
 // Each run shares the same mask. Later erasers are still suffixes in paint
 // order. A moved stroke or copy may additionally have a transformed prefix.
-function runsForLayer(strokes, sources, local) {
+function runsForLayer(strokes, sources, local, anchorOnly = false) {
   const erasers = new Map(), prefixes = new Map(), runs = [];
   function suffix(s) {
     const list = erasers.get(s.author);
@@ -462,7 +660,7 @@ function runsForLayer(strokes, sources, local) {
       const ref = s.cuts[j], source = sources.get(ref.seq);
       if (!source || source.author !== s.author) continue;
       const id = ref.unclipped ? -ref.seq : ref.seq;
-      if (!local.has(id)) local.set(id,localCut(source,ref.unclipped));
+      if (!local.has(id)) local.set(id,localCut(source,ref.unclipped,anchorOnly));
       const cut = local.get(id), matrix = placeCut(ref.matrix,cut);
       // Reuse the entire mask for strokes moved together, including after
       // a JSON round trip where equal transforms no longer share identity.
@@ -483,9 +681,27 @@ function runsForLayer(strokes, sources, local) {
 export const hasVisibleFill = s => s.fill?.opacity && (s.noStroke || s.points?.length !== 1);
 export const paintsInk = s => s.erase || (!s.noStroke && s.opacity !== 0) || hasVisibleFill(s);
 
+// Resolve bottom-up. A hidden, empty, or eraser-only source cannot reveal
+// its children. Their original strokes remain editable in resolveScene.
+export function visibleLayers(scene) {
+  const layers = [base, ...scene.layers].filter(l => l.visible && l.opacity > 0).sort(byDepth);
+  if (!layers.some(l => l.clipTo !== undefined)) return layers;
+  const content = new Set(), available = new Map();
+  for (const s of scene.strokes)
+    if (s.layer && !s.erase && paintsInk(s)) content.add(layerKey(s.author,s.layer));
+  return layers.filter(layer => {
+    if (layer.clipTo !== undefined) {
+      const source = available.get(layer.clipTo);
+      return source && source.author === layer.author;
+    }
+    if (layer.seq && content.has(layerKey(layer.author,layer.name))) available.set(layer.seq,layer);
+    return true;
+  });
+}
+
 export function paintLayers(strokes) {
   const scene = resolveScene(strokes);
-  const layers = [base, ...scene.layers].filter(l => l.visible && l.opacity > 0).sort(byDepth);
+  const layers = visibleLayers(scene);
   const content = new Map(layers.map(l => [layerKey(l.author,l.name), []]));
   const sources = new Map(), local = new Map();
   for (const s of scene.strokes) {

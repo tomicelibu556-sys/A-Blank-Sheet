@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fillAxis, makeHitTest, pathText, readPath, strokeBounds } from '../src/assets/inspector.js';
 import { paintLayers } from '../src/assets/scene.js';
+import { hitStroke } from '../src/assets/draw.js';
 
 const size = {width:800, height:500};
 const vector = {kind:'vector',width:2,commands:[['M',0,1],['Q',15,22,30,48],['L',8,12]]};
@@ -59,4 +60,21 @@ test('命中选择遵循图层顺序、擦除蒙版、作者过滤和隐藏状�
   assert.equal(hit([136,27]).seq,2);
   history.push({kind:'layer',author:'human',layer:'月亮',op:'visible',value:false,seq:5});
   assert.equal(makeHitTest(paintLayers(history),context)([136,27]).seq,3);
+});
+
+test('光层选取遵循下方图层边缘和擦痕，选取容差不会放大蒙版',()=>{
+  const layer=(layer,op='new',value)=>({kind:'layer',layer,op,value});
+  const dot={kind:'freehand',points:[[100,100]],width:100};
+  const entries=[{...dot,author:'xiaolong'},layer('底'),{...dot,layer:'底',width:40},
+    {...dot,erase:true,layer:'底',width:8},layer('光'),layer('光','clip','底'),
+    layer('光','blend','screen'),{...dot,layer:'光'}];
+  const history=entries.map((s,i)=>({author:'human',seq:i+1,...s}));
+  const hit=makeHitTest(paintLayers(history),{});
+  assert.equal(hit([100,100],null,null,8).seq,1);
+  assert.equal(hit([121,100],null,null,8).seq,1);
+  assert.equal(hit([115,100]).seq,8);
+  assert.equal(hit([115,100],'human','底').seq,3);
+  assert.equal(hit([100,100],'human','光',8),undefined);
+  assert.equal(hitStroke(history,[100,100],8,'光'),undefined);
+  assert.equal(hitStroke(history,[115,100],8,'光'),8);
 });

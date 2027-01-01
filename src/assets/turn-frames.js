@@ -28,6 +28,7 @@ export function makeTurnFrames(strokes, firstSeq, size) {
   const base = [], steps = [], paths = [];
   const seen = new WeakMap(), artists = new Map(), layers = new Map(), active = new Map();
   const slots = new Set(), detached = new Map();
+  const byId = new Map(), counted = new Map(), waiting = new Map();
   let packet = base;
   function geometry(ink) {
     const path = ink.points ?? ink.commands;
@@ -38,16 +39,50 @@ export function makeTurnFrames(strokes, firstSeq, size) {
     return seen.get(path);
   }
   function state(layer) {
-    if (!layers.has(layer)) layers.set(layer, { deferred:new Set(), masks:new Map() });
+    if (!layers.has(layer)) layers.set(layer, { count:0, deferred:new Set(), masks:new Map() });
     return layers.get(layer);
   }
-  function layerStyle(layer) {
+  // Count paint independently of what has been published. An edit can move
+  // several strokes at once, and a child can predate its source's first mark.
+  function countInk(id, records, hidden) {
+    const { ink, layer } = records.get(id);
+    const next = layer.seq && !hidden.has(id) && !ink.erase && paintsInk(ink) ? layer : undefined;
+    const old = counted.get(id);
+    if (old === next) return;
+    if (old) state(old).count--;
+    if (next) {
+      state(next).count++;
+      counted.set(id,next);
+    } else counted.delete(id);
+  }
+  function hasSource(layer) {
+    return layer?.visible && layer.opacity && layers.get(layer)?.count;
+  }
+  // Only layers with deferred work need a callback. Once both layers have
+  // appeared, changing source visibility hides/reveals all children through
+  // the shared paint plan without repeating their paths or style packets.
+  function show(layer) {
+    if (!layer.visible || !layer.opacity) return false;
+    if (layer.clipTo === undefined || hasSource(byId.get(layer.clipTo))) return true;
+    if (!waiting.has(layer.clipTo)) waiting.set(layer.clipTo,new Set());
+    waiting.get(layer.clipTo).add(layer);
+    state(layer).waiting = layer.clipTo;
+    return false;
+  }
+  function layerStyle(layer, visible = true) {
     if (!layer.seq) return;
-    const meta = state(layer), opacity = layer.visible ? layer.opacity : 0;
-    if (meta.opacity === opacity && (!opacity || meta.order === layer.order)) return;
+    const meta = state(layer);
+    // A newly bound invisible source must not get a slot. A previous binding
+    // to that same source already suppresses the child during a hidden edit.
+    if (!visible && (!meta.opacity || (layer.visible && layer.opacity && layer.clipTo === meta.clipTo))) return;
+    const { order, opacity, clipTo, blend } = visible ? layer : { order:meta.order, opacity:0 };
+    if (meta.opacity === opacity && meta.order === order && meta.clipTo === clipTo && meta.blend === blend) return;
     slots.add(layer.seq);
-    packet.push({ slot:layer.seq, order:layer.order, opacity });
-    Object.assign(meta, { order:layer.order, opacity });
+    const change = { slot:layer.seq, order, opacity };
+    if (clipTo !== undefined) change.clipTo = clipTo;
+    if (blend !== undefined) change.blend = blend;
+    packet.push(change);
+    Object.assign(meta, { order, opacity, clipTo, blend });
   }
   function emit({ ink, layer }, draw) {
     layerStyle(layer);
@@ -111,7 +146,8 @@ export function makeTurnFrames(strokes, firstSeq, size) {
     const { ink, layer } = record;
     if (!hidden.has(id) && paintsInk(ink)) {
       const meta = state(layer);
-      if (layer.visible && layer.opacity) {
+      if (show(layer)) {
+        meta.deferred.delete(id);
         // Moving paint keeps its depth, but only later cuts in the destination
         // layer apply in place. Defer unused erasers even during a layer reveal.
         if (!meta.masks.has(ink.author)) meta.masks.set(ink.author, { after:new Map(), cuts:[] });
@@ -141,25 +177,46 @@ export function makeTurnFrames(strokes, firstSeq, size) {
       packet.push({ slot:id });
     }
   }
+  function refresh(layer, records, hidden) {
+    const meta = layers.get(layer);
+    if (!meta) return;
+    if (meta.waiting !== undefined) {
+      waiting.get(meta.waiting)?.delete(layer);
+      delete meta.waiting;
+    }
+    const visible = show(layer);
+    if (meta.opacity !== undefined) layerStyle(layer,visible);
+    if (visible && meta.deferred.size) {
+      for (const id of [...meta.deferred].sort((a,b) => a-b))
+        if (records.get(id).layer === layer) update(id, records, hidden);
+      meta.deferred.clear();
+    }
+  }
+  function reveal(layer, records, hidden) {
+    const children = waiting.get(layer.seq);
+    if (!children || !hasSource(layer)) return;
+    waiting.delete(layer.seq);
+    for (const child of children) refresh(child,records,hidden);
+  }
   resolveScene(strokes, size, (event, changed, layer, records, hidden) => {
+    if (layer) byId.set(layer.seq,layer);
     if (event.seq < firstSeq) {
-      if (event.seq === firstSeq-1)
+      if (event.seq === firstSeq-1) {
+        for (const id of records.keys()) countInk(id,records,hidden);
         for (const id of records.keys()) update(id, records, hidden);
+      }
       return;
     }
     packet = [];
     steps.push(packet);
     if (layer) {
-      const meta = layers.get(layer);
-      if (meta?.opacity !== undefined) layerStyle(layer);
-      if (layer.visible && layer.opacity && meta?.deferred.size) {
-        for (const id of [...meta.deferred].sort((a,b) => a-b))
-          if (records.get(id).layer === layer) update(id, records, hidden);
-        meta.deferred.clear();
-      }
+      refresh(layer,records,hidden);
+      reveal(layer,records,hidden);
     } else {
+      for (const id of changed) countInk(id,records,hidden);
       for (const id of changed)
         update(id, records, hidden, event.kind === 'vector' || event.kind === 'freehand');
+      for (const id of changed) reveal(records.get(id).layer,records,hidden);
     }
   });
   for (const { change, ink, refs } of detached.values()) {
@@ -173,6 +230,7 @@ export function makeTurnFrames(strokes, firstSeq, size) {
   function renumber(change) {
     change.slot = rank.get(change.slot);
     if (change.layer) change.layer = rank.get(change.layer);
+    if (change.clipTo) change.clipTo = rank.get(change.clipTo);
     // An edit itself has no slot. Use the last visible slot at that instant.
     if (change.cutAfter) change.cutAfter = upperBound(ids,change.cutAfter);
     if (change.cuts) for (const ref of change.cuts) ref.slot = rank.get(ref.slot);
@@ -215,30 +273,33 @@ export function createTurnFrames({ base, steps, paths }, canvas) {
     return change ? { change, ...motion(change, paths[change.path]) } : { duration:step.length ? 160 : 60 };
   });
   let completed = -1, top;
-  function style({ slot, order, opacity }) {
-    return { seq:slot, order, opacity, visible:opacity > 0 };
+  function style({ slot, order, opacity, clipTo, blend }) {
+    return { seq:slot, order, opacity, visible:opacity > 0, clipTo, blend };
   }
-  function mark({ slot, layer, path, mask, draw, cuts, ...ink }, packet) {
+  function mark({ slot, layer, path, mask, draw, cuts, ...ink }, styles = layers) {
     const s = { ...ink, author:mask, seq:slot, ...shape(paths[path]) };
     if (cuts) s.cuts = cuts.map(({slot,...ref}) => ({seq:slot,...ref}));
     if (layer) {
       s.layer = 'l' + layer;
-      // A layer's very first visible mark can introduce its style in the
-      // same packet. Partial rendering must not advance the settled state.
-      s.displayLayer = layers.get(layer) ?? style(packet.find(c => c.slot === layer));
+      s.displayLayer = styles.get(layer);
     }
     return s;
   }
-  function apply(packet) {
+  function apply(packet, target = marks, styles = layers) {
     for (const c of packet) {
-      if (c.order !== undefined)
-        layers.set(c.slot, Object.assign(layers.get(c.slot) ?? {}, style(c)));
-      else if (c.path !== undefined) marks.set(c.slot, mark(c, packet));
-      else marks.delete(c.slot);
+      if (c.order !== undefined) styles.set(c.slot,style(c));
+      else if (c.path !== undefined) target.set(c.slot, mark(c,styles));
+      else target.delete(c.slot);
     }
   }
-  function settled() {
-    return [...marks.values()].sort((a,b) => a.seq-b.seq);
+  function settled(target = marks, styles = layers) {
+    // Styles are immutable so a preview can replace them without changing a
+    // preceding frame. Refresh retained marks only after their layer changes.
+    for (const [id,s] of target) if (s.displayLayer) {
+      const layer = styles.get(s.displayLayer.seq);
+      if (layer !== s.displayLayer) target.set(id,{ ...s, displayLayer:layer });
+    }
+    return [...target.values()].sort((a,b) => a.seq-b.seq);
   }
   function overlay(s) {
     return !s.erase && (s.layer ?? 'base') === top.name && top.canOverlay;
@@ -254,7 +315,7 @@ export function createTurnFrames({ base, steps, paths }, canvas) {
       }
       const change = timeline[completed].change;
       if (change && steps[completed].length === 1) {
-        const s = mark(change, steps[completed]);
+        const s = mark(change);
         if (overlay(s)) {
           marks.set(s.seq,s);
           paintStroke(paper,s);
@@ -278,7 +339,16 @@ export function createTurnFrames({ base, steps, paths }, canvas) {
     seek(n);
     const item = timeline[n];
     if (fraction > 0 && item?.change) {
-      const s = prefix(mark(item.change, steps[n]), item.distances, fraction);
+      if (steps[n].length > 1) {
+        // The first pen mark on a source also reveals any waiting clipped
+        // paint. Apply that packet to a preview as the source grows.
+        const preview = new Map(marks), styles = new Map(layers), id = item.change.slot;
+        apply(steps[n],preview,styles);
+        preview.set(id,prefix(preview.get(id),item.distances,fraction));
+        paintScene(ctx,settled(preview,styles),canvas);
+        return;
+      }
+      const s = prefix(mark(item.change), item.distances, fraction);
       if (overlay(s)) {
         ctx.drawImage(cache,0,0);
         paintStroke(ctx,s);

@@ -129,22 +129,59 @@ test('双方的结构化编辑共享校验、丢弃客户端附属数据，替�
   }
 });
 
+test('剪贴、解除、中文混合模式、保留字图层名都能转回指令，两端拒绝非法输入',()=>{
+  const actions = parse(['LAYER NEW NONE','LAYER NEW 光','LAYER CLIP 光 @NONE',
+    'LAYER BLEND 光 滤色','LAYER BLEND 光 正片叠底','LAYER BLEND 光 正常',
+    'LAYER BLEND 光 SCREEN','LAYER CLIP 光 NONE'].join('\n\n'));
+  assert.deepEqual(actions.slice(2).map(a=>a.value),['NONE','screen','multiply','normal','screen',null]);
+  roundTrip(actions);
+  assert.deepEqual(validateHumanStrokes(actions).strokes,actions);
+  for (const line of ['CLIP 光','CLIP 光 光','CLIP 光 base','CLIP 光 @','CLIP 光 月 影',
+    'BLEND 光','BLEND 光 __proto__','BLEND 光 toString','BLEND 光 lighten']) {
+    const result = parseTurnDsl('LAYER NEW 光\n\nLAYER '+line);
+    assert.equal(result.ok,false,line);
+    assert.equal(result.error.code,'LAYER');
+    assert.equal(result.error.line,3);
+    assert.equal(result.error.stroke_no,2);
+  }
+  for (const check of [validateHumanStrokes,validateVectorStrokes]) {
+    for (const value of ['constructor',null,undefined,false,['screen'],{mode:'normal'}])
+      assert.equal(check([{...actions[3],value}]).ok,false);
+    for (const value of ['base','光','',undefined,false,['银鳞'],{seq:1}])
+      assert.equal(check([{...actions[2],value}]).ok,false);
+  }
+});
+
 test('手册所有片段和完整晚霞可在 1000×700 直接试画，指令、场景与 SVG 一致', () => {
   const manual = readFileSync(new URL('../docs/commands.md',import.meta.url),'utf8');
   const fragments = [...manual.matchAll(/```text\r?\n([\s\S]*?)```/g)].map(m => m[1]);
-  assert.equal(fragments.length,7);
+  assert.equal(fragments.length,8);
   const example = readFileSync(new URL('../docs/sunset.txt',import.meta.url),'utf8');
   const boat = readFileSync(new URL('../docs/look.txt',import.meta.url),'utf8');
-  for (const source of [...fragments, example, boat]) {
+  const lit = example.trim()+'\n\n'+readFileSync(new URL('../docs/moonlight.txt',import.meta.url),'utf8');
+  for (const source of [...fragments, example, boat, lit]) {
     const s = parse(source);
     roundTrip(s);
     const history = appendTurn([],s,'xiaolong');
     const scene = resolveScene(history,CANVAS);
     const svg = renderCanvasSvg({strokes:history});
     assert.ok(scene.strokes.length);
+    if (source.includes('LAYER CLIP 月光')) {
+      const [scale,shade,light] = scene.layers;
+      assert.equal(shade.blend,'multiply');
+      assert.equal(light.blend,'screen');
+      assert.equal(shade.clipTo,scale.seq);
+      assert.equal(light.clipTo,scale.seq);
+    }
     if (source === boat) {
       assert.equal(s.length,70);
       assert.equal(scene.layers[0].order,-10);
+    }
+    if (source === lit) {
+      assert.equal(s.length,287);
+      const dragon = scene.layers.find(l=>l.name==='银龙');
+      assert.deepEqual(scene.layers.filter(l=>l.clipTo===dragon.seq).map(l=>l.blend),['multiply','screen']);
+      assert.deepEqual(scene.strokes.slice(0,-12), resolveScene(appendTurn([],parse(example),'xiaolong'),CANVAS).strokes);
     }
     assert.match(svg,/<path /);
     if (source === example) {

@@ -1,8 +1,11 @@
 // Optional acceptance test. Only the temporary profile and SQLite file
 // survive a restart. All application requests stay on our loopback origin.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -22,8 +25,30 @@ const checks = [], errors = [], posts = [], shots = [];
 let context, app, browser, restarts = 0;
 const record = (check,result=true) => { checks.push({check,result}); console.log(check); };
 
-async function start(port=0) {
-  app = createServer({port,filePath});
+// Optionally create the encrypted commands with the actual v5 UI, then
+// restart on the very same ephemeral origin with today's assets and store.
+async function v5Server() {
+  const release = '405a3bc5cc7b9cad5ea1785d8d93bc0aa94e2dff';
+  const dir = join(temp,'legacy');
+  const names = execFileSync('git',['ls-tree','-r','--name-only',release,'--','src',
+    'docs/commands.md','docs/look.txt','docs/sunset.txt'],{encoding:'utf8'}).trim().split(/\r?\n/);
+  for (const name of names) {
+    assert.match(name,/^(?:src\/(?:assets\/)?|docs\/)[\w-]+\.[a-z]+$/);
+    const file = join(dir,name);
+    mkdirSync(dirname(file),{recursive:true});
+    writeFileSync(file,execFileSync('git',['show',release+':'+name]));
+  }
+  return (await import(pathToFileURL(join(dir,'src','server.mjs')))).createServer;
+}
+function identity(path,version) {
+  const db=new DatabaseSync(path,{readOnly:true});
+  try {
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version,version);
+    return db.prepare('SELECT id FROM studio').get().id;
+  } finally { db.close(); }
+}
+async function start(port=0,serve=createServer) {
+  app = serve({port,filePath});
   await app.start();
   assert.notEqual(app.port,4420);
   context = await chromium.launchPersistentContext(profile,{
@@ -54,7 +79,16 @@ async function restart() {
   const {port,url} = app;
   await context.close();
   await app.close();
+  const old = process.argv.includes('--from-v5') && !restarts && identity(filePath,5);
   await start(port);
+  if (old) {
+    const dir=join(temp,'backups');
+    const copies=readdirSync(dir).filter(name=>/^before-v6-.*\.sqlite$/.test(name));
+    assert.equal(copies.length,1);
+    assert.equal(identity(join(dir,copies[0]),5),old);
+    assert.equal(identity(filePath,6),old);
+    record('使用 v5 程序加密暂存，v6 首次启动只生成一份备份，画册标识不变');
+  }
   assert.equal(app.url,url);
   restarts++;
 }
@@ -288,7 +322,7 @@ async function brushes({page,committed}) {
 }
 
 try {
-  await start();
+  await start(0,process.argv.includes('--from-v5') ? await v5Server() : createServer);
   await brushes(await commands());
   assert.deepEqual(errors,[]);
   record('仅有建纸、手动试画、交棒三次 POST，口令未进入请求，活动页没有明文页签草稿',posts);

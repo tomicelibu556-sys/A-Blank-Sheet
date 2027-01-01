@@ -433,6 +433,9 @@ export function bindEditor(form, {bindView, bindPalette, counter, readHistory}) 
   }
   inspector = bindInspector({
     author:'xiaolong', surface:image, view, scene:()=>scene, status, active:()=>true,
+    // Never replace geometry from an older preview while a manual edit is
+    // still waiting to parse. The separate append box is left untouched.
+    canReshape:()=>!checking && valid && area.value === lastGood?.text,
     apply:actions=>append([actions].flat().map(formatAction).join('\n\n')),
     locate:seq=>{
       if (seq<=previous.length) status('第 '+seq+' 笔已交棒。修改会在本轮追加 EDIT '+seq+'。');

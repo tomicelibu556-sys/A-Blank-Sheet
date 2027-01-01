@@ -1,0 +1,168 @@
+// Both painters share the same layer controls. This runs on a fresh in-memory
+// studio with an isolated browser profile. The silver scale is from the manual.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { app, page, verify, record, capture, click, draw, loaded, pixels, png, pass, at, line, preview } from './browser-session.mjs';
+
+const manual = readFileSync(new URL('../docs/commands.md',import.meta.url),'utf8');
+const scale = manual.split('```').find(s=>s.includes('LAYER NEW 银鳞')).replace(/^text/,'').trim();
+const panel = async () => { if (await page.isHidden('#layers-panel')) await click('#layers-panel-button'); };
+const row = name => page.locator('#layer-list button:enabled').filter({hasText:name});
+const add = async name => {
+  await panel();
+  await page.fill('#new-layer-name',name);
+  await click('#new-layer');
+  assert.equal(await row(name).getAttribute('aria-pressed'),'true');
+};
+const probe = [[150,350],[250,350],[300,350],[300,410],[300,476]];
+const state = () => pixels(draw,probe);
+const select = async (x,y,text) => {
+  await page.mouse.click(...await at(draw,x,y));
+  assert.match(await page.innerText('#selection-title'),text);
+  await click('#close-selection');
+};
+
+await verify(async()=>{
+  await page.goto(app.url);
+  await page.fill('[name=title]','鳞上的月光 · 模拟画作');
+  await page.selectOption('[name=size]','classic');
+  await page.selectOption('[name=first_turn]','xiaolong');
+  await click('form .primary');
+  await loaded();
+  // A stroke immediately beneath the mouse-drawn layers will show through
+  // the gap. No part of it is selectable as a source by the other painter.
+  await page.fill('[name=dsl]',scale);
+  await page.locator('#live-preview:visible').waitFor();
+  await panel();
+  await row('月光').click();
+  assert.equal(await page.inputValue('#layer-clip'),'银鳞');
+  assert.equal(await page.inputValue('#layer-blend'),'screen');
+  await page.selectOption('#layer-clip','');
+  await page.selectOption('#layer-blend','normal');
+  await page.selectOption('#layer-clip','银鳞');
+  await page.selectOption('#layer-blend','screen');
+  const text=await page.inputValue('[name=dsl]');
+  assert.match(text,/LAYER CLIP 月光 NONE\n\nLAYER BLEND 月光 normal\n\nLAYER CLIP 月光 银鳞\n\nLAYER BLEND 月光 screen$/);
+  await click('#close-layers');
+  await capture('01-scale');
+  await preview(text+'\n\nPEN #a94665 52\nM 85,350\nL 340,350');
+  await pass('xiaolong');
+  record('小龙以面板改写光影，解除、复原、预览和交棒',text.split('\n\n').slice(-4));
+  await click('.palette summary');
+  await page.fill('#custom-color','#486caa');
+  await click('.palette summary');
+  await page.fill('[name=width]','128');
+  await add('银鳞');
+  assert.equal(await page.isDisabled('#layer-clip'),true);
+  await click('#close-layers');
+  await line(150,350,370,350);
+  await click('[data-mode=erase]');
+  await page.fill('#eraser','48');
+  await line(250,350);
+  await click('[data-mode=pen]');
+  await panel();
+  await click('#layer-lock');
+  await add('晨光');
+  assert.deepEqual(await page.locator('#layer-clip option').allTextContents(),['不剪贴','银鳞']);
+  await page.selectOption('#layer-clip','银鳞');
+  await page.selectOption('#layer-blend','screen');
+  // Move past the other painter's shadow. At equal depth the newer light
+  // is still above its source, but moving down once more would cross it.
+  await click('#layer-down');
+  assert.equal(await page.inputValue('#layer-index'),'1');
+  assert.equal(await page.isDisabled('#layer-down'),true);
+  await click('#close-layers');
+  await click('.palette summary');
+  await page.fill('#custom-color','#ffbb66');
+  await click('.palette summary');
+  await page.fill('[name=width]','200');
+  await line(260,220,260,510);
+  const light=await state();
+  assert.deepEqual(light.sample.slice(0,2),['486caa','a94665']);
+  assert.equal(light.sample[4],'ffffff');
+  assert.notEqual(light.sample[2],'486caa');
+  assert.equal(light.sample[2],light.sample[3]);
+  await panel();
+  await page.selectOption('#layer-blend','multiply');
+  const dark=await state();
+  assert.notEqual(light.sample[2],dark.sample[2]);
+  await click('#draw-undo');
+  assert.deepEqual(await state(),light);
+  await click('#draw-redo');
+  assert.deepEqual(await state(),dark);
+  await panel();
+  await page.selectOption('#layer-clip','');
+  assert.equal((await state()).sample[4],'ffbb66');
+  await page.selectOption('#layer-clip','银鳞');
+  await row('银鳞').click();
+  await click('#layer-lock');
+  assert.ok(await page.isDisabled('#layer-up'));
+  await page.fill('#layer-name','银羽');
+  await click('#rename-layer');
+  await click('#layer-visible');
+  assert.equal((await state()).sample[2],'a94665');
+  await click('#layer-visible');
+  await row('晨光').click();
+  assert.equal(await page.inputValue('#layer-clip'),'银羽');
+  assert.deepEqual(await state(),dark);
+  await page.selectOption('#layer-blend','screen');
+  await click('#layer-lock');
+  assert.ok(await page.isDisabled('#layer-clip'));
+  assert.ok(await page.isDisabled('#layer-blend'));
+  await capture('02-panel');
+  await click('#layer-lock');
+  await click('#close-layers');
+  await page.reload();
+  await loaded();
+  await panel();
+  assert.equal(await page.inputValue('#layer-clip'),'银羽');
+  assert.equal(await page.inputValue('#layer-blend'),'screen');
+  assert.deepEqual(await state(),light);
+  await click('#close-layers');
+  await click('#select-stroke');
+  await select(250,350,/小龙/);
+  await select(300,350,/先生/);
+  await page.mouse.click(...await at(draw,300,476));
+  assert.equal(await page.isHidden('#selection-panel'),true);
+  await click('#select-stroke');
+  await pass('human');
+  record('同名层隔离、锁、排序、笔触剪贴、改名、隐藏、撤销重做、草稿重载和穿透选取',
+    {screen:light.sample,multiply:dark.sample,positions:probe});
+  await panel();
+  await row('影子').click();
+  assert.deepEqual(await page.locator('#layer-clip option').allTextContents(),['不剪贴','银鳞']);
+  await click('#close-layers');
+  await page.fill('[name=dsl]','LAYER BLEND 晨光 normal');
+  await page.locator('#preview-status[role=alert]').waitFor();
+  assert.match(await page.innerText('#preview-status'),/第 1 笔，第 1 行/);
+  record('另一位画者的图层不可操作',await page.innerText('#preview-status'));
+
+  // Use exactly what the painter can copy from the studio's built-in guide.
+  await page.goto(app.url+'/commands');
+  const scene=await page.innerText('#sample + pre'), glints=await page.innerText('#moonlight + p + pre');
+  await page.goto(app.url);
+  await page.fill('[name=title]','借一点月光 · 模拟画作');
+  await page.selectOption('[name=size]','classic');
+  await page.selectOption('[name=first_turn]','xiaolong');
+  await click('form .primary');
+  await loaded();
+  await page.fill('[name=dsl]',scene);
+  const live='#live-preview';
+  await page.locator(live+':visible').waitFor();
+  const coords=[[494,71],[575,125],[413,233],[505,130],[500,150],[750,168],[430,480]];
+  const before=await pixels(live,coords);
+  await click('#append-open');
+  await page.fill('#batch-text',glints);
+  await click('#append-apply');
+  assert.ok(await page.isHidden('#batch'),await page.innerText('#batch-note'));
+  const after=await pixels(live,coords);
+  for (const i of [0,1,2]) assert.notEqual(before.sample[i],after.sample[i]);
+  assert.deepEqual(before.sample.slice(3),after.sample.slice(3));
+  await preview(await page.inputValue('[name=dsl]'));
+  await pass('xiaolong');
+  assert.deepEqual(await pixels(draw,coords),after);
+  const file=await png('#draw-export','03-moonlight');
+  assert.deepEqual(await pixels(null,coords,file),after);
+  record('两批画完银龙，角、鼻、鳞片染上暖金，眼睛、腮红、月和小舟保持原色。实时、正式与导出逐像素相同',
+    {actions:scene.split('\n\n').length+glints.split('\n\n').length,coords,before:before.sample,after:after.sample,hash:after.hash});
+});

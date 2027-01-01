@@ -10,7 +10,7 @@ import { createServer } from '../src/server.mjs';
 import { indexLines } from '../src/assets/editor.js';
 import { tabDraft } from '../src/assets/drafts.js';
 
-for (const version of [2,3,4]) test(`v${version} 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端口占用时跳过升级`,async t=>{
+for (const version of [2,3,4,5]) test(`v${version} 启动升级前拍下含 WAL 的备份，旧画与旧回执可用，端口占用时跳过升级`,async t=>{
   const root=mkdtempSync(join(tmpdir(),'sheet-migration-')), filePath=join(root,'simulated.sqlite');
   const dir=join(root,'backups'), db=openStore({filePath});
   const {id}=db.createSheet({title:'模拟纸张',first_turn:'xiaolong',width:900,height:600});
@@ -20,7 +20,7 @@ for (const version of [2,3,4]) test(`v${version} 启动升级前拍下含 WAL �
   const before=db.getFrame(id);
   db.close();
   const legacy=new DatabaseSync(filePath);
-  legacy.exec(`DROP TABLE studio;
+  legacy.exec(`${version < 5 ? 'DROP TABLE studio;' : ''}
     ${version < 4 ? 'DROP TABLE unseen_turns; DROP TABLE watch_settings;' : ''}
     ${version < 3 ? 'DROP TABLE notes; DROP TABLE covers;' : ''} PRAGMA user_version=${version};`);
   const occupied=createServer({filePath:':memory:',port:0}), app=createServer({filePath,port:0});
@@ -38,7 +38,7 @@ for (const version of [2,3,4]) test(`v${version} 启动升级前拍下含 WAL �
   await app.close();
   const copies=()=>readdirSync(dir).filter(s=>s.endsWith('.sqlite'));
   assert.equal(copies().length,1);
-  assert.match(copies()[0], /^before-v5-/);
+  assert.match(copies()[0], /^before-v6-/);
   const old=new DatabaseSync(join(dir,copies()[0]),{readOnly:true});
   try {
     assert.equal(old.prepare('PRAGMA user_version').get().user_version,version);
@@ -46,7 +46,7 @@ for (const version of [2,3,4]) test(`v${version} 启动升级前拍下含 WAL �
     assert.equal(old.prepare('SELECT count(*) AS n FROM strokes').get().n,1);
     assert.equal(old.prepare('SELECT count(*) AS n FROM operations').get().n,2);
   } finally { old.close(); }
-  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version,5);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version,6);
   const studio = legacy.prepare('SELECT id FROM studio').get().id;
   assert.match(studio,/^[a-f0-9]{32}$/);
   await app.start();
@@ -55,7 +55,8 @@ for (const version of [2,3,4]) test(`v${version} 启动升级前拍下含 WAL �
   const upgraded=openStore({filePath});
   try {
     assert.equal(upgraded.studioId,studio);
-    assert.notEqual(upgraded.studioId,db.studioId);
+    if (version < 5) assert.notEqual(upgraded.studioId,db.studioId);
+    else assert.equal(upgraded.studioId,db.studioId);
     assert.deepEqual(upgraded.getFrame(id),before);
     assert.deepEqual(upgraded.applyOperation(first),receipt);
     upgraded.applyOperation({sheet_id:id,op_id:randomUUID(),author:'human',expected_revision:1,

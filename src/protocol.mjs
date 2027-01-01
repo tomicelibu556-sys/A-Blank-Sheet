@@ -26,6 +26,7 @@ export function resolveColor(value) {
 
 export const WIDTHS = Object.freeze([1, 2, 3, 5, 8, 12]);
 export const AUTHORS = Object.freeze(['human', 'xiaolong']);
+export const BLENDS = Object.freeze({ normal:'正常', multiply:'正片叠底', screen:'滤色' });
 export const GUIDES = Object.freeze(['off', '100', '50']);
 export const ZOOMS = Object.freeze([1, 2]);
 export const DEFAULT_STYLES = Object.freeze({

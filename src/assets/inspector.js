@@ -1,5 +1,7 @@
-import { resolveScene, paintLayers, inverseCut } from './scene.js';
-import { isName } from '../protocol.mjs';
+import { resolveScene, paintLayers, visibleLayers, inverseCut } from './scene.js';
+import { layerCovers } from './paint.js';
+import { BLENDS, isName } from '../protocol.mjs';
+import { bindCurveHandles } from './handles.js';
 
 // All coordinates shown in the inspector are relative to the current paper.
 // The original samples and control points stay local to an earlier clip.
@@ -94,8 +96,10 @@ function makePath(s) {
 
 // Cache bounds and native geometry for the lifetime of one resolved frame.
 // Hover needs neither a second full-size canvas nor a scan of every point.
-export function makeHitTest(layers, ctx) {
-  const runs = layers.slice().reverse().flatMap(layer => layer.runs.slice().reverse());
+export function makeHitTest(layers, ctx, size = ctx.canvas) {
+  const sources = new Map(layers.filter(l=>l.clipTo===undefined).map(l=>[l.seq,l]));
+  const runs = layers.slice().reverse().flatMap(l=>l.runs.slice().reverse().map(run=>({run,clipTo:l.clipTo})));
+  const geometric = new Map();
   const cache = new WeakMap();
   function contains(s, x, y, tolerance) {
     const clip = s.clip;
@@ -122,9 +126,23 @@ export function makeHitTest(layers, ctx) {
   }
   return (point, author, layer, tolerance = 0) => {
     const [x,y] = point;
+    // Several light layers may share a source. Only sample it once, and only
+    // if the cursor hits a candidate. Selection tolerance must not widen it.
+    const sampled = new Map();
+    function covered(id) {
+      if (!sampled.has(id)) {
+        const source = sources.get(id);
+        if (!source) return false;
+        if (typeof document === 'undefined') {
+          if (!geometric.has(id)) geometric.set(id,makeHitTest([source],ctx));
+          sampled.set(id,!!geometric.get(id)(point));
+        } else sampled.set(id,layerCovers(source,x,y,size));
+      }
+      return sampled.get(id);
+    }
     // Prefer actual ink over a nearby, thin foreground contour.
     for (const slack of tolerance ? [0,tolerance] : [0]) {
-      for (const run of runs) {
+      for (const {run,clipTo} of runs) {
         let masked;
         for (let i = run.strokes.length - 1; i >= 0; i--) {
           const s = run.strokes[i];
@@ -138,7 +156,7 @@ export function makeHitTest(layers, ctx) {
               if (contains(e.stroke,u,v,0)) { masked = true; break; }
             }
           }
-          if (masked) break;
+          if (masked || (clipTo !== undefined && !covered(clipTo))) break;
           return s;
         }
       }
@@ -353,7 +371,8 @@ function bindPresets(author, size, brush, style, notify) {
   update();
 }
 
-export function bindInspector({ author, surface, view, scene, apply, locate, status, active, insertStyle }) {
+export function bindInspector({ author, surface, view, scene, apply, locate, status, active, insertStyle,
+  canReshape = () => true }) {
   const root = byId('studio-tools'), viewport = surface.closest('.viewport'), paper = viewport.querySelector('.paper');
   const size = { width:+viewport.dataset.w, height:+viewport.dataset.h };
   const human = author === 'human';
@@ -364,6 +383,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     ${button('brush-panel-button','<i id="brush-dot"></i>画笔与填色')}
     ${button('layers-panel-button','图层 · 纸面')}
     ${button('selection-panel-button','所选笔迹')}
+    ${button('curve-mode','调曲线')}
     <small id="sheet-hint"></small>
   </div>
   <section class="sheet-panel" id="brush-panel" hidden>
@@ -409,12 +429,13 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
   const selected = new Set();
   let layer = 'base', picking = false, multi = false, strokes = [], layers = [], history = [], testHit;
   const ownLayer = name => layers.find(l=>l.name===name && l.author===author);
+  let shownLayers = new Set();
   const current = () => strokes.filter(s=>selected.has(s.seq));
   const canEdit = s => s.author === author && !ownLayer(layerOf(s))?.locked;
   const busy = () => active && !active();
   let noticeTimer, revision = 0;
-  function notify(message) {
-    status?.(message);
+  function notify(message, keepStatus = false) {
+    if (!keepStatus) status?.(message);
     const note = byId('inspector-message');
     note.textContent = message;
     note.hidden = false;
@@ -447,7 +468,8 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
         else selectMode(false);
       }
       if (name === 'layers') layerList();
-      if (name === 'selection') showSelection();
+      // Selection changes and scene revisions refresh the controls. Simply
+      // reopening the same panel must keep unapplied path or brush fields.
       open(name);
     };
     byId('close-'+name).onclick = () => open();
@@ -466,6 +488,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
   function style(erase = false) {
     const l = ownLayer(layer);
     if (l && (l.locked || !l.visible || l.opacity === 0)) throw new Error('当前图层已锁定或不可见，请先调整图层。');
+    if (l && !shownLayers.has(l)) throw new Error('剪贴来源暂时不可见，请先显示来源图层或在上面画一笔。');
     const style = layer === 'base' ? {} : { layer };
     if (!erase) {
       const { cap, blur, fill, noStroke, closed } = brush.read();
@@ -498,7 +521,9 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     layerList();
   }
   function layerOperation(op,value) {
-    if (submit({ kind:'layer', layer, op, value }) && op === 'rename') chooseLayer(value);
+    const applied = submit({ kind:'layer', layer, op, value });
+    if (applied && op === 'rename') chooseLayer(value);
+    if (!applied && (op === 'blend' || op === 'clip')) layerList();
   }
   function layerList() {
     const list = byId('layer-list'), properties = byId('layer-properties');
@@ -515,6 +540,7 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       const label = document.createElement('span'), info = document.createElement('small');
       label.textContent = (mine ? '' : owner(entry.author) + ' · ') + layerLabel(entry.name);
       info.textContent = [entry.visible ? percent(entry.opacity) : '隐藏', entry.locked ? '锁定' : '',
+        entry.clipTo !== undefined ? '剪贴' : '', entry.blend && entry.blend !== 'normal' ? BLENDS[entry.blend] : '',
         entry.name === 'base' ? '共享' : entry.order > 0 ? '+' + entry.order : entry.order].filter(Boolean).join(' · ');
       row.append(label,info);
       row.onclick = () => chooseLayer(entry.name);
@@ -526,14 +552,34 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       ${button('layer-up','上移')}${button('layer-down','下移')}</div>
     <div class="sheet-row"><input id="layer-name" aria-label="图层名称" maxlength="32">${button('rename-layer','重命名')}</div>
     <div class="sheet-row"><label>层不透明度<input type="range" id="layer-opacity" min="0" max="1" step="0.01"><output id="layer-pct"></output></label>${button('layer-alpha','应用')}</div>
+    <div class="sheet-row"><label for="layer-blend">混合模式</label><select id="layer-blend" aria-label="混合模式"></select></div>
+    <div class="sheet-row"><label for="layer-clip">剪贴到</label><select id="layer-clip" aria-label="剪贴到"></select></div>
+    <small id="clip-tip"></small>
     <div class="sheet-row">${number('layer-index','顺序',-100,100,0)}${button('layer-order','调整')}<small>负值在纸面下</small></div>`;
+    const blend = byId('layer-blend'), clip = byId('layer-clip');
+    for (const [mode,label] of Object.entries(BLENDS)) blend.add(new Option(label,mode));
+    blend.value = l.blend ?? 'normal';
+    blend.onchange = () => layerOperation('blend',blend.value);
+    clip.add(new Option('不剪贴',''));
+    const source = layers.find(other=>other.seq===l.clipTo);
+    const used = layers.some(other=>other.clipTo===l.seq);
+    if (!used) for (const other of ordered.slice(ordered.indexOf(l)+1)) {
+      if (other.author === author && other.clipTo === undefined) clip.add(new Option(other.name,other.name));
+    }
+    clip.value = source?.name ?? '';
+    clip.disabled = clip.length < 2;
+    clip.onchange = () => layerOperation('clip',clip.value || null);
+    byId('clip-tip').textContent = used ? '已有图层剪贴到这里。解除后才能剪贴到其他层。'
+      : source && l.visible && l.opacity && !shownLayers.has(l) ? '来源层为空或不可见，剪贴内容也会暂时隐藏。'
+      : clip.disabled ? '在自己的底图上方新建一层，就可以往底图里画光影。'
+      : '只在下方所选图层的笔迹里显色。整理层序时请让来源留在下方。';
     byId('layer-name').value = l.name;
     byId('layer-index').value = l.order;
     const opacity = byId('layer-opacity');
     opacity.value = l.opacity;
     opacity.oninput = () => byId('layer-pct').textContent = percent(+opacity.value);
     opacity.oninput();
-    if (l.locked) for (const el of properties.querySelectorAll('button,input')) el.disabled = el.id !== 'layer-lock';
+    if (l.locked) for (const el of properties.querySelectorAll('button,input,select')) el.disabled = el.id !== 'layer-lock';
     byId('layer-visible').onclick = () => layerOperation('visible',!l.visible);
     byId('layer-lock').onclick = () => layerOperation('locked',!l.locked);
     byId('layer-alpha').onclick = () => layerOperation('opacity',+opacity.value);
@@ -551,7 +597,9 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
       const adjacent = ordered[ordered.indexOf(l)-d];
       const next = adjacent && adjacent.order+d;
       const control = byId(id);
-      control.disabled = l.locked || !adjacent || Math.abs(next)>100;
+      const crosses = source && (next < source.order || next === source.order && l.seq < source.seq)
+        || used && layers.some(c=>c.clipTo===l.seq && (next > c.order || next === c.order && l.seq > c.seq));
+      control.disabled = l.locked || !adjacent || Math.abs(next)>100 || !!crosses;
       control.onclick = () => layerOperation('order',next);
     }
   }
@@ -568,6 +616,12 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     const all = current();
     if (!all.length || !all.every(canEdit)) return notify('请选择自己未锁定的笔迹。');
     return submit({kind:'edit', targets:all.map(s=>s.seq),patch});
+  }
+  function pathReady() {
+    if (canReshape()) return true;
+    // Keep the parser's detailed line number and error visible.
+    notify('先等指令预览更新，或修正未完成的指令。',true);
+    return false;
   }
   const value = id => readNumber(byId(id));
   function transform(copy) {
@@ -599,8 +653,13 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     } catch (e) { notify(e.message); }
   }
 
+  let displayed, displayedAt;
   function showSelection() {
     const all = current(), first = all[0], summary = byId('selection-panel-button');
+    if (displayedAt === revision && all.length === 1 && first === displayed) return;
+    displayed = all.length === 1 ? first : undefined;
+    displayedAt = revision;
+    curves.sync(all.length === 1 && canEdit(first) ? first : null);
     props.replaceChildren();
     highlight(overlay,all);
     summary.hidden = !first;
@@ -696,8 +755,12 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     byId('unset-group').disabled = !all.some(s=>s.group);
     if (single) {
       const path = byId('selection-path');
-      byId('edit-path').ontoggle = e => { if (e.target.open && !path.value) path.value = pathText(first); };
+      byId('edit-path').ontoggle = e => {
+        if (e.target.open && !path.dataset.changed && !path.value) path.value = pathText(first);
+      };
+      path.oninput = () => { path.dataset.changed = 'yes'; };
       byId('apply-path').onclick = () => {
+        if (!pathReady()) return;
         try { operation(readPath(path.value,!!first.points,size)); }
         catch (e) { notify(e.message); }
       };
@@ -709,7 +772,8 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     history = scene();
     const state = resolveScene(history);
     layers = state.layers;
-    const hidden = new Set(layers.filter(l=>!l.visible || !l.opacity).map(l=>l.author+':'+l.name));
+    shownLayers = new Set(visibleLayers(state));
+    const hidden = new Set(layers.filter(l=>!shownLayers.has(l)).map(l=>l.author+':'+l.name));
     strokes = state.strokes.filter(s=>!s.erase && !hidden.has(s.author+':'+layerOf(s)));
     testHit = null;
     if (!ownLayer(layer)) layer = 'base';
@@ -720,17 +784,47 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     showSelection();
   }
   function hit(point,author,layer) {
-    testHit ??= makeHitTest(paintLayers(history),ctx);
+    testHit ??= makeHitTest(paintLayers(history),ctx,size);
     return testHit(point,author,layer,3*size.width/paper.getBoundingClientRect().width);
   }
   const selectButton = byId('select-stroke'), multiButton = byId('multi-stroke');
+  function selectionHint() {
+    byId('sheet-hint').textContent = !picking ? '' : curves.active()
+      ? '□ 移锚点 · ● 调弧度 · ◆ 拉弯直线 · Esc 退出'
+      : '拖动移动 · Shift 多选 · Ctrl 只选自己 · Esc 退出';
+    multiButton.hidden = !picking || curves.active();
+  }
+  const curves = bindCurveHandles({
+    paper, size, toggle:byId('curve-mode'),
+    commit(patch) {
+      byId('inspector-message').hidden = true;
+      return operation(patch);
+    },
+    allowed() {
+      if (busy() || !pathReady()) return false;
+      const path = byId('selection-path');
+      if (path?.dataset.changed && path.value !== pathText(current()[0]))
+        return notify('请先应用「修改路径」里的改动。',true);
+      return true;
+    },
+    changed(on) {
+      if (on) {
+        byId('inspector-message').hidden = true;
+        if (!picking) selectMode(true);
+        multi = false;
+        multiButton.ariaPressed = 'false';
+        view.pen();
+        open();
+      }
+      selectionHint();
+    },
+  });
   let formerMode;
   function selectMode(on) {
     picking = on;
     viewport.classList.toggle('sheet-selecting', picking);
     selectButton.ariaPressed = String(picking);
-    multiButton.hidden = !picking;
-    byId('sheet-hint').textContent = picking ? '拖动移动 · Shift 多选 · Ctrl 只选自己 · Esc 退出' : '';
+    selectionHint();
     if (human) byId('find-ink').hidden = !on;
     open();
     if (on) {
@@ -780,10 +874,12 @@ export function bindInspector({ author, surface, view, scene, apply, locate, sta
     e.preventDefault();
     e.stopImmediatePropagation();
     if (busy()) return;
+    if (curves.begin(e)) return;
     const paperRect = paper.getBoundingClientRect();
     const sx = size.width/paperRect.width, sy = size.height/paperRect.height;
     const x = (e.clientX-paperRect.left)*sx, y = (e.clientY-paperRect.top)*sy;
     const s = hit([x,y], e.ctrlKey || e.metaKey ? author : undefined);
+    if (curves.active() && s && selected.has(s.seq) && !e.shiftKey) return;
     if (!s) {
       selected.clear();
       showSelection();
