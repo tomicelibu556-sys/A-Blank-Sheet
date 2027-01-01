@@ -1,0 +1,74 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "Tied layers, literal NONE, rename, blend",
+    "result": "LAYER NEW NONE\n\nON NONE\nPEN #5678ab 60\nM 200,300\nQ 200,300 700,300\n\nLAYER NEW Sun\n\nLAYER ORDER Sun 1\n\nON Sun\nPEN #ff4400 20\nM 300,100\nL 300,500\n\nLAYER CLIP Sun @NONE\n\nLAYER RENAME NONE Mid\n\nLAYER BLEND Sun multiply"
+  },
+  {
+    "check": "Unapplied path survival on reopening after curve guard",
+    "result": {
+      "blocked": "请先应用「修改路径」里的改动。",
+      "original": "M 200,300\nQ 200,300 700,300",
+      "pending": "M 333,333\nL 555,555",
+      "reopened": "M 333,333\nL 555,555"
+    }
+  },
+  {
+    "check": "Coincident Q control and M anchor",
+    "result": {
+      "visible": "control",
+      "actual": "control",
+      "edit": {
+        "kind": "edit",
+        "targets": [
+          2
+        ],
+        "patch": {
+          "commands": [
+            [
+              "M",
+              200,
+              300
+            ],
+            [
+              "Q",
+              200,
+              170,
+              700,
+              300
+            ]
+          ]
+        }
+      }
+    }
+  },
+  {
+    "check": "Window blur cancels live drag",
+    "result": true
+  },
+  {
+    "check": "Confirmed clipped colors",
+    "result": {
+      "width": 1000,
+      "height": 700,
+      "sample": [
+        "ffffff",
+        "562000",
+        "5678ab"
+      ],
+      "hash": "ef8560f5933d98f0dbc383567d2f8ca028ef5f9d2932e875b373c98a87d6a740"
+    }
+  },
+  {
+    "check": "Draft undo/redo plus bent line across handoff",
+    "result": {
+      "width": 1000,
+      "height": 700,
+      "sample": [],
+      "hash": "88db242b78b8d59d6fb685a3f08655e3ee91b6426ce9d4f67e0316f6678b2dbd"
+    }
+  }
+]

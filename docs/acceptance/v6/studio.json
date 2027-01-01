@@ -1,0 +1,165 @@
+[
+  {
+    "check": "浏览器",
+    "result": "159.0.4402.78"
+  },
+  {
+    "check": "64 笔 × 24 Q 私密试画",
+    "result": {
+      "chars": 71655,
+      "ms": 216,
+      "width": 1000,
+      "height": 700,
+      "sample": [
+        "2563eb",
+        "0f766e"
+      ],
+      "hash": "9569d36e9a2cff271edf48c7e3ba6c01bbc0f7ddb9ea4210dcc32f8f7439939b"
+    }
+  },
+  {
+    "check": "交棒后的原画",
+    "result": {
+      "width": 1000,
+      "height": 700,
+      "sample": [
+        "2563eb",
+        "0f766e"
+      ],
+      "hash": "9569d36e9a2cff271edf48c7e3ba6c01bbc0f7ddb9ea4210dcc32f8f7439939b"
+    }
+  },
+  {
+    "check": "四边扩展后旧画区像素比对",
+    "result": {
+      "size": [
+        1200,
+        800
+      ],
+      "hash": "9569d36e9a2cff271edf48c7e3ba6c01bbc0f7ddb9ea4210dcc32f8f7439939b",
+      "count": 0,
+      "max": 0,
+      "sum": 0
+    }
+  },
+  {
+    "check": "#draw-canvas 滚轮缩放、拖动",
+    "result": {
+      "factor": 1.6160620869414855,
+      "dy": 45
+    }
+  },
+  {
+    "check": "#sheet-image 滚轮缩放、拖动",
+    "result": {
+      "factor": 1.6160613395072319,
+      "dy": 45
+    }
+  },
+  {
+    "check": "试画与纠错后仍保留小龙的缩放和位置",
+    "result": true
+  },
+  {
+    "check": "先生擦除、整笔删、撤销重做、本轮 PNG",
+    "result": {
+      "width": 1200,
+      "height": 800,
+      "sample": [
+        "f02d41",
+        "2563eb",
+        "2563eb",
+        "ffffff",
+        "ffffff",
+        "7b3ff0"
+      ],
+      "hash": "f6847e6c2c3a00057f9c1a7e763b30267b6cb61582fa69e1ee36c188a459a9af"
+    }
+  },
+  {
+    "check": "末次试画、结画、画册 SVG 全像素一致",
+    "result": {
+      "width": 1200,
+      "height": 800,
+      "sample": [
+        "f02d41",
+        "2563eb",
+        "ffffff",
+        "0f766e",
+        "f02d41",
+        "ffffff"
+      ],
+      "hash": "3f7b1549ffa794920f5960f5d21e9d25bd83fce49633a0c311d134c9fe246d93"
+    }
+  },
+  {
+    "check": "逐笔与动画回放、成品 PNG",
+    "result": {
+      "width": 1200,
+      "height": 800,
+      "sample": [
+        "f02d41",
+        "2563eb",
+        "ffffff",
+        "0f766e",
+        "f02d41",
+        "ffffff"
+      ],
+      "hash": "3f7b1549ffa794920f5960f5d21e9d25bd83fce49633a0c311d134c9fe246d93"
+    }
+  },
+  {
+    "check": "回放读回笔序与坐标",
+    "result": {
+      "strokes": 76,
+      "turns": 7,
+      "curves": 64,
+      "colors": 64,
+      "first": [
+        429.9999791815407,
+        400.0000117840928,
+        0
+      ],
+      "last": [
+        769.9999618982915,
+        400.0000117840928,
+        55.800000000046566
+      ],
+      "xiao": [
+        [
+          "M",
+          1100,
+          730
+        ],
+        [
+          "Q",
+          1150,
+          730,
+          1180,
+          730
+        ]
+      ]
+    }
+  },
+  {
+    "check": "先填无效自定义宽度，再改竖版",
+    "result": "1120 × 1600"
+  },
+  {
+    "check": "半透明交叠、吸管、斜擦和跨轮恢复均与预览全像素一致",
+    "result": {
+      "alpha": {
+        "width": 400,
+        "height": 350,
+        "sample": [],
+        "hash": "098f7b7c4150a66f712f3c4893ed80d8f1d656cc2b3c50414cfc67f4f32cfb71"
+      },
+      "restoredAlpha": {
+        "width": 400,
+        "height": 350,
+        "sample": [],
+        "hash": "aeda806783c7a4b775b5e8b7d2661ea79bf60d6824eb292beb01555ca01bb661"
+      }
+    }
+  }
+]

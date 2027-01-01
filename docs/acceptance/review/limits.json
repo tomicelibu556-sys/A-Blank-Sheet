@@ -1,0 +1,151 @@
+[
+  {
+    "delta": -1,
+    "name": "unused eraser and active eraser",
+    "client": true,
+    "server": true,
+    "rev": 1,
+    "expected": true
+  },
+  {
+    "delta": -1,
+    "name": "40 * 99960 + 39 * 41 = 3999999",
+    "client": true,
+    "server": true,
+    "rev": 2,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "unused eraser and active eraser",
+    "client": true,
+    "server": true,
+    "rev": 1,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "40 * 99961 + 39 * 40 = 4000000",
+    "client": true,
+    "server": true,
+    "rev": 2,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "over-limit intermediate even if later removed",
+    "client": false,
+    "server": false,
+    "rev": 2,
+    "expected": false,
+    "reason": "第 1 笔 · 交错剪贴需要重复绘制过多路径，请将同一来源的剪贴图层排在一起。"
+  },
+  {
+    "delta": 0,
+    "name": "over-limit hidden source",
+    "client": true,
+    "server": true,
+    "rev": 3,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "other artist updates blend",
+    "client": true,
+    "server": true,
+    "rev": 4,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "reveal over-limit source",
+    "client": false,
+    "server": false,
+    "rev": 4,
+    "expected": false,
+    "reason": "第 1 笔 · 交错剪贴需要重复绘制过多路径，请将同一来源的剪贴图层排在一起。"
+  },
+  {
+    "delta": 0,
+    "name": "restore active eraser and reveal",
+    "client": true,
+    "server": true,
+    "rev": 5,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "other artist adds visible ink",
+    "client": true,
+    "server": true,
+    "rev": 6,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "new active eraser",
+    "client": false,
+    "server": false,
+    "rev": 6,
+    "expected": false,
+    "reason": "第 1 笔 · 交错剪贴需要重复绘制过多路径，请将同一来源的剪贴图层排在一起。"
+  },
+  {
+    "delta": 0,
+    "name": "hide by zero alpha",
+    "client": true,
+    "server": true,
+    "rev": 7,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "hide second source",
+    "client": true,
+    "server": true,
+    "rev": 8,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "single source visible",
+    "client": true,
+    "server": true,
+    "rev": 9,
+    "expected": true
+  },
+  {
+    "delta": 0,
+    "name": "reveal second source",
+    "client": false,
+    "server": false,
+    "rev": 9,
+    "expected": false,
+    "reason": "第 1 笔 · 交错剪贴需要重复绘制过多路径，请将同一来源的剪贴图层排在一起。"
+  },
+  {
+    "delta": 0,
+    "name": "reduce repeats before reveal",
+    "client": true,
+    "server": true,
+    "rev": 10,
+    "expected": true
+  },
+  {
+    "delta": 1,
+    "name": "unused eraser and active eraser",
+    "client": true,
+    "server": true,
+    "rev": 1,
+    "expected": true
+  },
+  {
+    "delta": 1,
+    "name": "40 * 99962 + 39 * 39 = 4000001",
+    "client": false,
+    "server": false,
+    "rev": 1,
+    "expected": false,
+    "reason": "第 162 笔 · 交错剪贴需要重复绘制过多路径，请将同一来源的剪贴图层排在一起。"
+  }
+]

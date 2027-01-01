@@ -1,10 +1,42 @@
 # A Blank Sheet 开发交接与验收
 
-当前版本对应 `43094de`。本轮新增「先看落笔」、最近一轮的回放、按住对比和多窗口草稿保护。沿用原来的绘画指令和交棒流程。
+本次验收的代码是 `7efde96`，使用 v6 格式。v4 发布基线为 `8f067f2`，v5 草稿和擦痕检查点为 `405a3bc`。本版保留这两项进展，加入剪贴蒙版、图层混合与可视化调曲线。旧画不重写，继续通过新操作修改自己的旧笔。
 
 要开始画画，请看[完整指令手册](commands.md)。升级已有画册前请阅读[启用和回退步骤](upgrade.md)。所有截图来自隔离测试环境。
 
-## 接棒时，先看落笔
+## 本次交付
+
+在经典画纸上用小龙指令试画[银龙与月光](sunset.txt)，再把[借一点月光](moonlight.txt)的 18 项指令加入本轮。原来的 269 项保持不变。也可以只试手册中银鳞的小例子。
+
+| 功能 | 位置和约定 |
+| --- | --- |
+| 剪贴和混合 | [指令解析](../src/dsl.mjs)与[面板](../src/assets/inspector.js)共用混合模式。下方同作者独立层以创建笔号绑定，重命名保留引用。来源可锁定，禁止嵌套、反向排序和跨作者引用。光层的路径独立，底图移动时照亮的范围会改变。 |
+| 合成与选笔 | [Canvas](../src/assets/paint.js)和 [SVG](../src/svg.mjs)先处理来源层的透明度、柔边和擦除，再剪贴，最后按层混合。画布复用一张原尺寸的来源蒙版，选笔只读鼠标附近的 64×64 像素。大量交错来源的重复渲染在[场景](../src/assets/scene.js)内逐步校验，临近预算时按实际遮罩去重。 |
+| 曲线 | [控制点](../src/assets/handles.js)只画在交互浮层。拖放或方向键微调追加普通 EDIT，保持旧笔序。拉弯手绘时仅把两个显示锚点之间的采样换成 Q。局部改形沿用路径替换的规则，擦痕与渐变留在原位。整笔变换会带走缺口。 |
+| 私密草稿 | [加密存储](../src/assets/vault.js)和[恢复界面](../src/assets/private-draft.js)按画册、画纸、角色、版本隔离。主动开启后用口令加密正文并保存于浏览器 IndexedDB。口令不上传，无找回机制。列表里的画作标识、角色和时间等元数据可见。两窗写入冲突另存副本。交棒后保留加密稿，可在便签中管理。 |
+| 擦痕随行 | 新修改的 `followCuts` 记录让平移、旋转、缩放、换层和复制携带擦痕。旧事件仍按原规则解释。撤销擦除会检查所有受影响的图层锁。 |
+| 升级 | v5 增加画册标识，v6 只升版本号，防止旧程序误读新图层。开服时先取得端口，发现 v1–v5 库时创建、验证一致性备份，再在事务中升级。保留原来的网站地址与浏览器配置才能继续用本机加密稿。 |
+
+## v6 验收与独立复核
+
+Node.js 24.16.0 的 178 项测试全部通过。浏览器使用全新或专为测试建立的 Edge 159 配置、独立临时库或内存库以及系统分配的端口。14 个浏览器脚本另加一次从真实 v5 代码恢复加密草稿的运行。下表均为模拟数据。
+
+| 范围 | 证据 |
+| --- | --- |
+| 两位画者 | [面板与指令](acceptance/layer-tools/evidence.json)验证同名层隔离、排序、锁定、改名、源层擦痕穿透、隐藏、重载和撤销重做。[面板](acceptance/layer-tools/02-panel.png) · [287 项指令的银龙成品](acceptance/layer-tools/03-moonlight.png) |
+| 剪贴与混合 | [月下归帆](acceptance/light/03-moonlight.png)三轮 412 步。[逐像素结果](acceptance/light/evidence.json)包含 956,771 个命中探针、交错来源、移动擦痕、正式交棒、回放和两次 PNG。该例 Canvas 与 SVG 的最大通道差为 1，PNG 与对应 Canvas 一致。 |
+| 曲线 | [三轮 17 笔](acceptance/handles/evidence.json)覆盖缩放平移、长曲线分页、键盘、失焦或取消、未完成的指令、对方和锁定笔迹、跨轮扩纸、历史和导出。[调整中](acceptance/handles/01-preview.png) · [鼠标手绘](acceptance/handles/03-freehand.png) · [扩纸后](acceptance/handles/05-expanded.png) |
+| 私密草稿 | [两次独立浏览器与服务重启](acceptance/vault/vault.json)后恢复未完成正文、待追加批次、有效图像、当前层和撤销重做。错口令无法查看，双窗口分叉后两份都能打开。[解锁前](acceptance/vault/02-locked.png) · [分叉](acceptance/vault/03-fork.png) · [配额和归档](acceptance/private/evidence.json) · [后退缓存](acceptance/return/evidence.json) |
+| 擦痕与迁移 | [七轮 23 笔](acceptance/cuts/evidence.json)覆盖移动、重复复制、跨层、共同擦痕与恢复。[回放](acceptance/cuts/04-replay.png) · [历史 v2 和 v4 模拟库](acceptance/upgrade/v6.json) · [v5 加密稿升级复测](acceptance/vault-v5/vault.json) |
+| 本版旧功能回归 | [画室](acceptance/v6/studio.json) · [画笔](acceptance/v6/brush.json) · [长指令](acceptance/v6/art.json) · [先看落笔](acceptance/v6/turn.json) · [逐帧核对](acceptance/v6/frames.json) · [多窗口](acceptance/v6/windows.json) |
+
+两位独立上下文的 Codex 检查代码并各自用隔离画册复测。曲线复核发现重合圆点被误认成锚点、面板重新展开丢失未应用路径，均已修复，[原场景复测](acceptance/review/curve.json)通过。另有 120 组共 6,000 次顺放和跳转与完整重绘的绘制调用一致。图层复核发现空层橡皮误占预算和单像素画布边缘漏选。修复后[原预算案例](acceptance/review/budget.json)、[原选取案例](acceptance/review/hit-child.json)通过。[交错场景](acceptance/review/interleave.json)的 6,075 个接棒帧和 675 个编辑视图与整图重绘逐像素一致。
+
+扩大画布后，复核者还发现长斜线跨分界和半透明边缘取整的偏差。选笔改为复用原尺寸蒙版和绘制所用的透明度合成步骤。复测覆盖[长斜线](acceptance/review/seams.json)、[四档透明度](acceptance/review/round-quick.json)和原选取案例，合计 2,061,892 个采样点无漏选或误选。[18 个预算临界检查](acceptance/review/limits.json)和[2,160 次随机预算比对](acceptance/review/budget-random.json)均符合预期。
+
+浏览器对照以 Edge 的软件绘制路径为准。不同浏览器或加速方式对抗锯齿与滤镜的取整可能不同。不能把某个案例的零差异外推到所有平台。实体触控笔尚未验收。请在模拟画册测试，不要拿已有作品做迁移实验。
+
+## v4 延续功能 · 接棒时，先看落笔
 
 ![《看看》模拟回合停在帆上第一道弯](acceptance/turn/03-first-curve.png)
 
@@ -16,9 +48,9 @@
 | [画册与入口](../src/html.mjs) | 待看页只引用 `before.svg`，不嵌入成品或指令。隐藏封面优先。正式播放、拖进度或跳到末帧才请求最近回合。原始全程回放仍限结画后。开关与观看状态属于共用画册，不能用于身份认证。 |
 | [回合数据](../src/assets/turn-frames.js)和[播放器](../src/assets/turn-player.js) | 只提供最新正式回合的起始画面和逐步变化，省去采样时间、图层名与未出现的旧路径。局部擦除沿用原路径和遮罩，遮罩不等于删除底层数据。路径按长度展开，无轮廓填色渐显，非绘画操作按步生效。 |
 | [画室对比](../src/assets/turn-tools.js) | 回看在独立的同源浮窗中运行，画室保留原草稿。私密指令页保持 `connect-src 'none'`。按住对比使用原纸面的缩放和位移，失焦和取消输入都释放。 |
-| [多窗口](../src/assets/window-guard.js) | 同源窗口只广播画纸编号和正式版本。服务端校验扩纸、结画和交棒版本。旧稿留在原页签，提交回执只清理提交方对应草稿。未启用跨设备或关闭浏览器后的草稿持久化。 |
+| [多窗口](../src/assets/window-guard.js) | 同源窗口只广播画纸编号和正式版本。服务端校验扩纸、结画和交棒版本。旧稿留在原页签，提交回执只清理提交方对应的普通暂存。加密稿在原浏览器内另行管理，未启用跨设备同步。 |
 
-## 本轮验收
+## v4 验收记录
 
 Node.js 24.16.0 的 128 项测试全部通过。7 组 Edge 159 浏览器脚本使用独立浏览器环境，端口由系统分配。四组旧版回归覆盖长指令、跨轮编辑、七轮接力、私密试画、旧画迁移和导出。以下是三组新增验收。
 
@@ -38,7 +70,7 @@ Node.js 24.16.0 的 128 项测试全部通过。7 组 Edge 159 浏览器脚本�
 | 编辑、图层与橡皮 | [画面计算](../src/assets/scene.js)按笔序还原画面。修改旧笔时追加操作，保持原笔号和历史帧。按画者区分同名层，校验归属和锁定状态。 |
 | 私密试画 | [指令编辑器](../src/assets/editor.js)在本页防抖预览。[草稿](../src/assets/drafts.js)按页签、画作、角色和版本暂存。语法不完整时保留最近有效画面。手动核对后才能确认交棒。 |
 | 画纸、回放与导出 | [鼠标绘画](../src/assets/draw.js)、[选笔面板](../src/assets/inspector.js)、[Canvas](../src/assets/paint.js)、[SVG](../src/svg.mjs) 和[回放](../src/assets/animate.js)共用画面计算。修改渲染时同时检查透明度、擦除、扩纸裁剪和导出。 |
-| 服务与持久化 | [服务](../src/server.mjs)先取得监听端口，再备份并检查旧库。[存储](../src/store.mjs)在事务中升级到 v4，保留交棒的版本检查和重复提交保护。 |
+| 服务与持久化 | [服务](../src/server.mjs)先取得监听端口，再备份并检查旧库。[存储](../src/store.mjs)在事务中升级到 v6，保留交棒的版本检查和重复提交保护。 |
 
 ## 画册与草稿的边界
 
@@ -77,6 +109,13 @@ node tools/verify-windows.mjs data/checks/windows
 node tools/verify-art.mjs data/checks/art
 node tools/verify-brush.mjs data/checks/brush
 node tools/verify-studio.mjs data/checks/studio
+node tools/verify-vault.mjs data/checks/vault
+node tools/verify-private.mjs data/checks/private
+node tools/verify-return.mjs data/checks/return
+node tools/verify-cuts.mjs data/checks/cuts
+node tools/verify-light.mjs data/checks/light
+node tools/verify-layer-tools.mjs data/checks/layer-tools
+node tools/verify-handles.mjs data/checks/handles
 ```
 
 [迁移验收](../tools/verify-upgrade.mjs)会从本地 Git 标签读取旧版代码。在这个公开仓库的完整克隆中，先运行 `git tag --list baseline-before-color-layers-20261231`。若没有该标签，可用以下命令在本地标记已发布的旧版提交。已有标签时跳过第一行。
@@ -84,4 +123,7 @@ node tools/verify-studio.mjs data/checks/studio
 ```sh
 git tag baseline-before-color-layers-20261231 2d3087750f036b1d316eaf25045b1c5f25568bc9
 node tools/verify-upgrade.mjs data/checks/upgrade
+node tools/verify-vault.mjs data/checks/vault-v5 --from-v5
 ```
+
+升级脚本还读取 v4 发布提交 `8f067f2`，最后一条指令读取 v5 检查点 `405a3bc`。旧代码均从本地 Git 导出到临时目录，只生成模拟画作与测试草稿。测试不需要复制现有画册。

@@ -1,0 +1,30 @@
+[
+  {
+    "runs": 1,
+    "samples": 48011,
+    "fp": 0,
+    "fn": 0,
+    "worst": 0
+  },
+  {
+    "runs": 1,
+    "samples": 48011,
+    "fp": 0,
+    "fn": 0,
+    "worst": 0
+  },
+  {
+    "runs": 1,
+    "samples": 48011,
+    "fp": 0,
+    "fn": 0,
+    "worst": 0
+  },
+  {
+    "runs": 10,
+    "samples": 48011,
+    "fp": 0,
+    "fn": 0,
+    "worst": 0
+  }
+]
